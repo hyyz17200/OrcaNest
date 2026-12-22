@@ -1,0 +1,28 @@
+"""Capture the host language once per invocation, including its workers."""
+from contextvars import ContextVar
+
+chinese = ContextVar("orcanest_chinese", default=False)
+
+
+def host_is_chinese(host) -> bool:
+    """Call from the Script worker: the preference is read with a host tool."""
+    try:
+        if hasattr(host, "app_language"):
+            code = host.app_language()
+        else:
+            code = host.tools.call("preferences_get", {"keys": ["language"]})["items"][0]["value"]
+    except Exception:
+        # The GUI may be unavailable. Never keep the window from opening.
+        return False
+    return isinstance(code, str) and code.strip().lower().replace("-", "_").split("_")[0] == "zh"
+
+
+def tr(en: str, zh: str) -> str:
+    return zh if chinese.get() else en
+
+
+def count_text(n: int, *, sets: bool = False) -> str:
+    unit = tr("set", "套") if sets else tr("part", "件")
+    if not chinese.get() and n != 1:
+        unit += "s"
+    return f"{n} {unit}"

@@ -1,0 +1,190 @@
+"""Footprint extraction: exact XY projection of a triangle mesh, plus a
+conservative simplified version for the solver."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+
+import numpy as np
+import shapely
+from shapely import affinity
+from shapely.errors import GEOSException
+from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry.base import BaseGeometry
+
+# Tiny morphological closing radius (mm) that seals float pinholes between
+# projected triangles. Closing only ever grows the shape, so it is safe.
+_CLOSE_EPS = 0.005
+
+
+def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
+    """Exact XY projection (shadow) of a mesh given in world coordinates.
+
+    Keeps real concavities and through-holes; no convex hull or bbox.
+    """
+    v = np.asarray(vertices, dtype=np.float64)
+    t = np.asarray(triangles, dtype=np.int64)
+    if len(v) == 0 or len(t) == 0:
+        raise ValueError("empty mesh")
+    tri = v[t][:, :, :2]  # (M, 3, 2)
+    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
+    tri = tri[np.abs(area2) > 1e-10]  # vertical faces project to nothing
+    if len(tri) == 0:
+        raise ValueError("mesh has no XY extent")
+    rings = np.concatenate([tri, tri[:, :1]], axis=1)
+    polys = shapely.polygons(rings)
+    try:
+        shape = shapely.union_all(polys)
+    except GEOSException as exc:
+        if "TopologyException" not in str(exc):
+            raise
+        # Nearly coincident projected edges can break floating-point noding.
+        # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
+        shape = shapely.union_all(polys, grid_size=1e-6)
+    shape = shape.buffer(_CLOSE_EPS, join_style="mitre").buffer(-_CLOSE_EPS, join_style="mitre")
+    return _clean(shape.buffer(0))
+
+
+def _clean(g: BaseGeometry, min_area: float = 1e-4) -> BaseGeometry:
+    polys = [p for p in _polygons(g) if p.area > min_area]
+    if not polys:
+        raise ValueError("footprint is empty")
+    return polys[0] if len(polys) == 1 else MultiPolygon(polys)
+
+
+def _polygons(g: BaseGeometry) -> list[Polygon]:
+    if g.is_empty:
+        return []
+    if isinstance(g, Polygon):
+        return [g]
+    if hasattr(g, "geoms"):
+        out = []
+        for sub in g.geoms:
+            out.extend(_polygons(sub))
+        return out
+    return []
+
+
+def polygons(g: BaseGeometry) -> list[Polygon]:
+    return _polygons(g)
+
+
+def drop_useless_holes(g: BaseGeometry, min_hole_area: float) -> BaseGeometry:
+    """Fill holes too small to ever contain another copy of the part."""
+    out = []
+    for p in _polygons(g):
+        holes = [h for h in p.interiors if Polygon(h).area >= min_hole_area]
+        out.append(Polygon(p.exterior, holes))
+    return out[0] if len(out) == 1 else MultiPolygon(out)
+
+
+def conservative_simplify(g: BaseGeometry, max_vertices: int = 100, tol: float = 0.03) -> BaseGeometry:
+    """Simplified shape with few vertices that is guaranteed to contain ``g``.
+
+    Douglas-Peucker keeps every original edge within ``tol`` of the simplified
+    outline, so growing it by ``tol`` contains the original again. The
+    tolerance is raised until the vertex count suits the solver (PackingSolver
+    slows down sharply with vertex count).
+    """
+    pts = shapely.points(np.vstack([np.asarray(r.coords) for p in _polygons(g)
+                                    for r in (p.exterior, *p.interiors)]))
+    while True:
+        s = g.simplify(tol, preserve_topology=True)
+        # grow only by how far the original actually sticks out (max at a vertex)
+        outside = pts[~shapely.covers(s, pts)]
+        grow = float(shapely.distance(s.boundary, outside).max()) + 1e-6 if len(outside) else 1e-6
+        for _ in range(4):
+            c = s.buffer(grow, join_style="mitre", mitre_limit=2.0)
+            # snap to a 1 um grid and drop collinear / duplicate points: the
+            # solver rejects near-degenerate edges (sub-um bevels at sharp tips)
+            c = shapely.set_precision(c, 1e-3).simplify(0)
+            if c.buffer(2e-3).contains(g):   # 2 um snapping slack, absorbed by solver safety
+                break
+            grow *= 1.5
+        else:
+            c = g.convex_hull if tol > 1.0 else None
+        if c is not None and (vertex_count(c) <= max_vertices or tol > 1.0):
+            return c
+        tol *= 1.5
+
+
+def vertex_count(g: BaseGeometry) -> int:
+    n = 0
+    for p in _polygons(g):
+        n += len(p.exterior.coords) - 1
+        n += sum(len(h.coords) - 1 for h in p.interiors)
+    return n
+
+
+def place(g: BaseGeometry, angle_deg: float, x: float, y: float) -> BaseGeometry:
+    """Rotate about the local origin (counter-clockwise, degrees) then translate."""
+    return affinity.translate(affinity.rotate(g, angle_deg, origin=(0.0, 0.0)), x, y)
+
+
+def reserved(g: BaseGeometry, distance: float) -> BaseGeometry:
+    """Round outward offset for nesting and display. Keep the original for distance checks."""
+    if distance == 0:
+        return g
+    # Keep chord error small compared to the solver's 0.02 mm safety allowance.
+    return g.buffer(distance, quad_segs=max(16, math.ceil(8 * math.sqrt(distance))))
+
+
+def ring_points(ring, ccw: bool = True) -> list[tuple[float, float]]:
+    """Ring coordinates without the closing duplicate, in the given winding."""
+    coords = list(ring.coords)[:-1]
+    signed = 0.0
+    for (x1, y1), (x2, y2) in zip(coords, coords[1:] + coords[:1]):
+        signed += x1 * y2 - x2 * y1
+    if (signed > 0) != ccw:
+        coords.reverse()
+    return [(float(x), float(y)) for x, y in coords]
+
+
+def to_svg_path(g: BaseGeometry) -> str:
+    parts = []
+    for p in _polygons(g):
+        for ring in [p.exterior, *p.interiors]:
+            pts = list(ring.coords)
+            parts.append("M" + " L".join(f"{x:.2f},{-y:.2f}" for x, y in pts) + "Z")
+    return " ".join(parts)
+
+
+@dataclass
+class Footprint:
+    exact: BaseGeometry       # true projection, local frame (instance origin = 0,0)
+    solver: BaseGeometry      # simplified, including the one-sided clearance
+    clearance: float = 0.0
+
+    @property
+    def area(self) -> float:
+        return self.exact.area
+
+    @property
+    def size(self) -> tuple[float, float]:
+        x0, y0, x1, y1 = self.exact.bounds
+        return x1 - x0, y1 - y0
+
+
+def build_footprint(world_vertices: np.ndarray, triangles: np.ndarray,
+                    origin_xy: tuple[float, float], max_vertices: int = 100) -> Footprint:
+    exact = mesh_footprint(world_vertices, triangles)
+    exact = affinity.translate(exact, -origin_xy[0], -origin_xy[1])
+    return simplify_footprint(exact, exact.area, max_vertices)
+
+
+def simplify_footprint(exact: BaseGeometry, min_area: float, max_vertices: int = 100,
+                       clearance: float = 0.0) -> Footprint:
+    solver = drop_useless_holes(reserved(exact, clearance), min_hole_area=min_area)
+    solver = conservative_simplify(solver, max_vertices=max_vertices)
+    solver = drop_useless_holes(solver, min_hole_area=min_area)
+    return Footprint(exact=exact, solver=solver, clearance=clearance)
+
+
+def rotation_z(angle_deg: float) -> np.ndarray:
+    a = math.radians(angle_deg)
+    c, s = math.cos(a), math.sin(a)
+    m = np.eye(4)
+    m[0, 0], m[0, 1], m[1, 0], m[1, 1] = c, -s, s, c
+    return m

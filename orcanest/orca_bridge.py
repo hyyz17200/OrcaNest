@@ -1,0 +1,473 @@
+"""Read Orca references only on the UI thread. Mutate only through the Script worker."""
+from __future__ import annotations
+
+from .i18n import tr
+
+import math
+import os
+import time
+import traceback
+from dataclasses import dataclass
+
+import numpy as np
+
+from .project3mf import BuildItem, Component, ObjectInfo, Scene, _truthy
+
+_FEATURES = ("outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
+             "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id")
+_KEYS = (
+    "printable_area", "bed_exclude_area", "enable_wrapping_detection",
+    "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
+    "wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width",
+    "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
+    "raft_layers", "support_filament", "support_interface_filament", "brim_filament_id",
+    "filament_colour", *_FEATURES,
+)
+def _changed():
+    return tr("The project or printer settings changed. Close and reopen OrcaNest.", "当前工程或打印配置已变化，请关闭后重新启动 OrcaNest。")
+
+
+class StillRunning(RuntimeError):
+    """Orca has not finished the call, so its effect on the project is unknown."""
+
+
+def command(host, name, *, wait=60, **args):
+    reply = host.tools.call(name, args)
+    deadline = time.monotonic() + wait
+    while reply.get("status") in ("running", "blocked_by_dialog"):
+        if time.monotonic() >= deadline or reply["status"] == "blocked_by_dialog":
+            raise StillRunning(tr(f"{name} is waiting for Orca job {reply['job']}. Check Orca before retrying.", f"{name} 仍在等待 Orca，任务 {reply['job']}。请检查 Orca，不要重复提交。"))
+        reply = host.tools.call("app_wait", {"for": "job", "job": reply["job"], "timeout_s": 5})
+    return reply
+
+
+def inventory(host):
+    """Group all instances by object, retaining plate membership, IDs and poses."""
+    rows = {}
+    offset = 0
+    while True:
+        listing = command(host, "object_list", detail=True, offset=offset, limit=500)
+        for plate in [*listing["plates"], {"index": -1, "objects": listing["outside"]}]:
+            for row in plate["objects"]:
+                obj = rows.setdefault(str(row["id"]), {
+                    "index": row["index"], "parts": row["parts"], "instances": {},
+                    "filament": row.get("filament", 1), "ranges": row.get("layer_config_ranges", [])})
+                for inst in row["instances"]:
+                    obj["instances"][inst["index"]] = (plate["index"], inst)
+        if "next_offset" not in listing:
+            return rows
+        offset = listing["next_offset"]
+
+
+@dataclass(frozen=True)
+class Plate:
+    index: int
+    name: str
+    shift: tuple[float, float]
+    tower: tuple[float, float] | None
+    sequence: str
+    changes: tuple[int, ...] = ()
+
+    @property
+    def label(self):
+        return tr(f"Plate {self.index + 1}", f"第 {self.index + 1} 盘") + (f" · {self.name}" if self.name else "")
+
+
+def current_plate(host):
+    # Orca reports the world-space bounding box corner, not the printer's
+    # local (0,0). Subtract the first plate's corner for centred beds too.
+    plates = command(host, "plate_list", limit=500)["items"]
+    first = next(p for p in plates if p["index"] == 0)
+    active = next((p for p in plates if p["current"]), None)
+    if active is None:
+        raise ValueError(tr("Select a plate first.", "请先选择打印盘"))
+    if active["locked"]:
+        raise ValueError(tr(f"Unlock plate {active['index'] + 1} first.", f"第 {active['index'] + 1} 盘已锁定，请先解锁"))
+    x, y = active["origin"]
+    x0, y0 = first["origin"]
+    tower = active.get("wipe_tower")
+    changes = tuple(item["filament"] for item in active.get("layer_gcode", [])
+                    if item["type"] == "change_filament" and item.get("filament"))
+    return Plate(active["index"], active["name"], (x - x0, y - y0),
+                 tuple(tower) if tower else None, active["print_sequence"], changes)
+
+
+def _slot(value):
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return 0
+
+
+def assigned_filaments(row, settings, overrides, part_overrides):
+    """Pre-slice assignments. Slot 0 inherits, and unused sidebar slots never count."""
+    used = set()
+    for part in row["parts"]:
+        if part["type"] not in ("part", "modifier"):
+            continue
+        slot = _slot(part.get("filament"))
+        if part["type"] == "part":
+            slot = slot or _slot(row["filament"]) or 1
+        used.add(slot)
+        used.update(_slot(k) for k, n in part.get("painted", {}).get("mmu", {}).items() if n)
+    for values in part_overrides:
+        used.update(_slot(values.get(key)) for key in _FEATURES)
+    for layer in row["ranges"]:
+        used.update(_slot(layer["values"].get(k)) for k in ("extruder", *_FEATURES))
+    config = {**settings, **overrides}
+    keys = list(_FEATURES)
+    if _truthy(config.get("enable_support")) or _slot(config.get("raft_layers")) > 0:
+        keys.extend(("support_filament", "support_interface_filament"))
+    for key in keys:
+        used.add(_slot(overrides.get(key)) or _slot(settings.get(key)))
+    if config.get("brim_type", "no_brim") not in ("no_brim", ""):
+        used.add(_slot(config.get("brim_filament_id")))
+    return {slot for slot in used if slot > 0}
+
+
+def _overrides(entity, keys):
+    return {k: entity.config_value(k) for k in entity.config_keys() if k in keys}
+
+
+def signature(host):
+    model = host.model()
+    bundle = host.preset_bundle()
+    config = {key: value for key in _KEYS if (value := bundle.full_config_value(key)) is not None}
+    objects = tuple(
+        (obj.id(), obj.printable,
+         tuple((v.id(), v.is_model_part(), v.facets_count(), v.matrix().tobytes()) for v in obj.volumes()),
+         tuple((i.id(), i.printable, i.matrix().tobytes()) for i in obj.instances()),
+         _overrides(obj, _KEYS))
+        for obj in model.objects())
+    return model.id(), config, objects, model.current_plate_index()
+
+
+class LiveProject(Scene):
+    def __init__(self, host, rows, plate: Plate):
+        self.stamp = signature(host)
+        if self.stamp[3] != plate.index:
+            raise ValueError(_changed())
+        self.plate = plate
+        self.project_settings = dict(self.stamp[1], print_sequence=plate.sequence)
+        if plate.tower is not None:
+            self.project_settings["wipe_tower_x"], self.project_settings["wipe_tower_y"] = plate.tower
+        else:
+            for key in ("wipe_tower_x", "wipe_tower_y"):
+                values = str(self.project_settings.get(key, "")).split(",")
+                self.project_settings[key] = values[plate.index] if plate.index < len(values) else values[0]
+        self.objects = {}
+        self.object_settings = {}
+        self.meshes = {}
+        self.targets = set()
+        self.rotations = {}
+        self.rows = rows
+        self.filaments = set(plate.changes)
+        for index, obj in enumerate(host.model().objects()):
+            oid = str(obj.id())
+            row = rows.get(oid)
+            instances = obj.instances()
+            if not row or row["index"] != index or len(row["instances"]) != len(instances):
+                raise ValueError(_changed())
+            local = [n for n in range(len(instances)) if row["instances"][n][0] == plate.index]
+            if not local:
+                continue
+            info = ObjectInfo(oid, obj.name or tr(f"Object {index + 1}", f"模型 {index + 1}"), [])
+            for n in local:
+                inst = instances[n]
+                _, data = row["instances"][n]
+                if data["id"] != inst.id() or not np.allclose(data["offset"], inst.offset(), rtol=0, atol=1e-6):
+                    raise ValueError(_changed())
+                transform = inst.matrix().copy()
+                transform[:2, 3] -= plate.shift
+                info.items.append(BuildItem(oid, transform, "", obj.printable and inst.printable))
+            volumes = obj.volumes()
+            overrides = self.stamp[2][index][-1]
+            if any(item.printable for item in info.items):
+                parts = (_overrides(v, _FEATURES) for v in volumes if v.is_model_part() or v.is_modifier())
+                self.filaments.update(assigned_filaments(row, self.project_settings, overrides, parts))
+                self.object_settings[oid] = {**self.project_settings, **overrides}
+            for volume in volumes:
+                if not volume.is_model_part():
+                    continue
+                key = str(volume.id())
+                mesh = volume.mesh()
+                # Orca exports views into native storage. Never carry those views into a solver thread.
+                self.meshes[key] = (mesh.vertices().copy(), mesh.triangles().copy())
+                info.components.append(Component("", key, volume.matrix()))
+            if not info.components:
+                continue
+            self.objects[oid] = info
+            first = instances[local[0]]
+            # Orca clones the last global instance when growing the count.
+            if all(item.printable for item in info.items) and all(
+                    inst.mirror() == first.mirror() and
+                    np.allclose(inst.scaling_factor(), first.scaling_factor(), rtol=1e-7)
+                    for inst in instances):
+                self.targets.add(oid)
+                self.rotations[oid] = tuple(map(math.degrees, first.rotation()))
+        if not self.targets:
+            raise ValueError(tr(f"Add a printable object to {plate.label}. Instances must use the same scale and mirroring.", f"请在{plate.label}放置可打印模型。同一模型的实例需使用相同缩放和镜像。"))
+        colours = self.project_settings.get("filament_colour")
+        if colours:
+            maximum = len(colours.split(";"))
+            self.filaments = {slot for slot in self.filaments if 1 <= slot <= maximum}
+        bed = self.bed()
+        self.avoid_prime_tower = len(self.filaments) > 1 and bed is not None and bed.prime_tower is not None
+
+    def same_as(self, other) -> bool:
+        """Whether a layout computed for one reading of the project still fits the other."""
+        return (self.stamp, self.plate) == (other.stamp, other.plate) and self.same_models(other)
+
+    def same_models(self, other) -> bool:
+        """Whether the plate holds the same objects in the same places. Settings may differ."""
+        # The signature holds mesh IDs and sizes only. The user may have edited
+        # a mesh in place since, so compare the vertices too.
+        return ((self.stamp[0], self.plate.index, self.rows) == (other.stamp[0], other.plate.index, other.rows)
+                and self.meshes.keys() == other.meshes.keys()
+                and all(np.array_equal(a, b) for key in self.meshes
+                        for a, b in zip(self.meshes[key], other.meshes[key])))
+
+    def _mesh(self, path, objectid):
+        return self.meshes[objectid]
+
+    def capacity(self, oid):
+        return 1000 - len(self.rows[oid]["instances"]) + len(self.objects[oid].items)
+
+    def plan(self, host, result):
+        """Preflight every object before closing the window or issuing any write."""
+        if (not result or not result.report.ok or result.sets < 1
+                or result.job.project is not self or not self.targets.issuperset(result.job.ids)):
+            raise ValueError(tr("Optimize again and check the layout.", "请重新优化并检查排版"))
+        if signature(host) != self.stamp:
+            raise ValueError(_changed())
+        groups = [[] for _ in result.job.ids]
+        for placement in result.placements:
+            groups[placement.part].append(placement)
+        plans = []
+        for oid, q, group in zip(result.job.ids, result.job.quantities, groups):
+            if len(group) != q * result.sets:
+                raise ValueError(tr("Part counts do not match the number of complete sets.", "零件数量与完整套数不符"))
+            try:
+                plans.append(self._plan_object(oid, group))
+            except ValueError as exc:
+                raise ValueError(f"{self.objects[oid].name} · {exc}") from exc
+        return plans
+
+    def _plan_object(self, oid, placements):
+        rx, ry, rz = self.rotations[oid]
+        z = float(self.objects[oid].items[0].transform[2, 3])
+        dx, dy = self.plate.shift
+        poses = [([float(p.x + dx), float(p.y + dy), z], [rx, ry, rz + float(p.angle)])
+                 for p in placements]
+        if not np.isfinite(poses).all():
+            raise ValueError(tr("Invalid layout coordinates.", "排版坐标无效"))
+        instances = self.rows[oid]["instances"]
+        local = sorted(n for n, (plate, _) in instances.items() if plate == self.plate.index)
+        total = len(instances) - len(local) + len(poses)
+        if total > 1000:
+            raise ValueError(tr(f"Orca allows 1000 instances per object. This plate can hold up to {1000 - len(instances) + len(local)}.", f"Orca 每个模型最多 1000 个实例，本盘最多可排 {1000 - len(instances) + len(local)} 个"))
+        # Count changes append/remove at the end. Deleting a middle index in
+        # 1d4914fc can corrupt the plate membership of later instances.
+        if any(instances[n][0] != self.plate.index for n in range(total, len(instances))):
+            raise ValueError(tr("Reducing the count would affect other plates. Keep the current count or split these instances into separate objects first.", "缩减数量会影响其他盘的实例。请保留本盘现有数量或先在 Orca 中将本盘实例拆为独立对象。"))
+        indices = local[:len(poses)] + list(range(len(instances), total))
+        return oid, poses, self.plate, indices, total
+
+
+def rotation_matrix(degrees):
+    # Orca may return another Euler representation at a pole or across +/-180.
+    x, y, z = np.deg2rad(degrees)
+    sx, sy, sz = np.sin([x, y, z])
+    cx, cy, cz = np.cos([x, y, z])
+    return np.array([[cz*cy, cz*sy*sx - sz*cx, cz*sy*cx + sz*sx],
+                     [sz*cy, sz*sy*sx + cz*cx, sz*sy*cx - cz*sx],
+                     [-sy, cy*sx, cy*cx]])
+
+
+def _verify_object(row, before, plan):
+    oid, poses, selected, indices, total = plan
+    actual = row["instances"]
+    if len(actual) != total or any(actual.get(n) != entry for n, entry in before.items()
+                                   if entry[0] != selected.index):
+        raise RuntimeError(tr("Instance count or instances on other plates changed unexpectedly.", "实例数量或其他盘的实例回读与原工程不符"))
+    base = before[indices[0]][1]
+    for n, (position, rotation) in zip(indices, poses):
+        plate, data = actual[n]
+        if (plate != selected.index or data["mirrored"] != base["mirrored"] or not data["printable"]
+                or not np.allclose(data["offset"], position, atol=1e-4, rtol=0)
+                or not np.allclose(data["scale"], base["scale"], rtol=1e-6)
+                or not np.allclose(rotation_matrix(data["rotation_deg"]), rotation_matrix(rotation),
+                                   rtol=0, atol=1e-6)):
+            raise RuntimeError(tr(f"Verification failed for object {oid}, instance {n+1}.", f"模型 {oid} 实例 {n+1} 回读校验失败"))
+
+
+@dataclass(frozen=True)
+class Change:
+    """An applied layout, with what is needed to take it back."""
+    before: dict
+    after: dict
+    writes: int     # each one is a single step in Orca's undo history
+    count: int      # parts placed
+
+
+def _revert(host, before, writes, unsure=False, step=lambda done: None) -> bool:
+    """Undo our own writes only, then compare the project with the original."""
+    for done in range(writes):
+        command(host, "undo", history="project")
+        step(done + 1)
+    if inventory(host) == before:
+        return True
+    if not unsure:
+        return False
+    # The write that failed may have reached the undo history as well.
+    command(host, "undo", history="project")
+    return inventory(host) == before
+
+
+def wait_for_main_window(host):
+    # on_close may run before wx exits ShowModal. Do not mutate behind a modal.
+    if not command(host, "app_wait", **{"for": "no_dialog", "timeout_s": 5})["satisfied"]:
+        raise RuntimeError(tr("A dialog is still open. Close it and try again.", "仍有对话框打开，请关闭后重试"))
+
+
+def apply(host, original, plans) -> Change:
+    """One shared preflight, then sequential writes. Never retry a mutation."""
+    selected = plans[0][2]
+    count = sum(len(plan[1]) for plan in plans)
+    writes = completed = 0
+    writing = False
+    progress = host.ui.create_progress_dialog("OrcaNest", tr("Checking project…", "正在核对当前工程…"), count + 1)
+    try:
+        if current_plate(host) != selected or inventory(host) != original:
+            raise RuntimeError(_changed())
+        expected = original.copy()
+        for plan in plans:
+            oid, poses, _, indices, total = plan
+            row = original[oid]
+            before = row["instances"]
+            target = dict(object=row["index"], object_id=int(oid))
+            if len(before) != total:
+                writing = True
+                command(host, "object_set_instances", **target, count=total)
+                writes, writing = writes + 1, False
+                snapshot = inventory(host)
+                row = snapshot[oid]
+                if snapshot != {**expected, oid: row}:
+                    raise RuntimeError(_changed())
+            if row["index"] != target["object"] or set(row["instances"]) != set(range(total)):
+                raise RuntimeError(tr("Orca returned an unexpected instance count or object index.", "Orca 返回的实例数量或对象索引不符"))
+            if any(row["instances"][n][1]["id"] != before[n][1]["id"]
+                   for n in range(min(total, len(before)))):
+                raise RuntimeError(_changed())
+            for n, (position, rotation) in zip(indices, poses):
+                inst = row["instances"][n][1]
+                writing = True
+                reply = command(host, "object_transform", **target, instance=n, instance_id=inst["id"],
+                                position=position, rotate=rotation, mode="absolute", drop_to_bed=False)
+                writes, writing = writes + 1, False
+                if reply["plate"] != selected.index or not np.allclose(reply["offset"], position, atol=1e-4, rtol=0):
+                    raise RuntimeError(tr(f"Instance {n+1} does not match the preview.", f"实例 {n+1} 的实际位置与预览不符"))
+                completed += 1
+                progress.update(completed, tr(f"Applying layout · {completed}/{count}", f"正在应用排版 · {completed}/{count}"))
+            snapshot = inventory(host)
+            actual = snapshot[oid]
+            expected[oid] = actual
+            if (snapshot != expected or actual["index"] != row["index"]
+                    or any(actual["instances"][n][1]["id"] != row["instances"][n][1]["id"] for n in indices)):
+                raise RuntimeError(_changed())
+            _verify_object(actual, before, plan)
+        return Change(original, expected, writes, count)
+    except Exception as exc:
+        if not writes and not writing:
+            raise
+        restored = False
+        # Never undo while Orca may still be carrying out the last call.
+        if not isinstance(exc, StillRunning):
+            progress.update(completed, tr("Restoring the project…", "应用失败，正在恢复工程…"))
+            try:
+                restored = _revert(host, original, writes, writing)
+            except Exception:
+                traceback.print_exc()
+        if restored:
+            raise RuntimeError(tr(f"{exc}\nThe layout was not applied. The project is back to how it was.",
+                                  f"{exc}\n排版未应用，工程已恢复到应用前的状态。")) from exc
+        raise RuntimeError(tr(f"{exc}\nChecked {completed}/{count} positions. The project may have changed. Check it and undo as needed before saving over the original.", f"{exc}\n已核对 {completed}/{count} 个位置。工程可能已部分修改，请检查并按需多次撤销，勿直接覆盖原文件。")) from exc
+    finally:
+        progress.close()
+
+
+def undo(host, change: Change):
+    """Take a whole layout back, unless the project was edited after it."""
+    wait_for_main_window(host)
+    if inventory(host) != change.after:
+        raise RuntimeError(tr("The project changed after the layout was applied. Undo step by step with Ctrl+Z.",
+                              "应用排版后工程又有改动，请用 Ctrl+Z 逐步撤销"))
+    progress = host.ui.create_progress_dialog("OrcaNest", tr("Undoing layout…", "正在撤销排版…"), change.writes + 1)
+    try:
+        def step(done):
+            progress.update(done, tr(f"Undoing layout · {done}/{change.writes}", f"正在撤销排版 · {done}/{change.writes}"))
+        if not _revert(host, change.before, change.writes, step=step):
+            raise RuntimeError(tr("The project does not fully match its state before the layout. Check it, or use Redo to go forward again.",
+                                  "撤销后的工程与排版前不完全一致，请检查，也可用重做恢复"))
+    finally:
+        progress.close()
+    show_tab(host, "prepare")
+
+
+def show_tab(host, tab):
+    """Slicing switches Orca to Preview. Going back is a courtesy, never a failure."""
+    try:
+        command(host, "view_set", tab=tab)
+    except Exception:
+        traceback.print_exc()
+
+
+_VALIDATE_WARNING = 9  # NotificationType::ValidateWarning
+
+
+def slice_plate(host, plate: Plate) -> dict:
+    """Slice one plate and return its statistics and Orca's warnings."""
+    # Slicing a full plate takes minutes. Orca shows its own progress and Cancel.
+    reply = command(host, "plate_slice", wait=7200, plates=plate.index, timeout_s=7200)
+    result = next((p for p in reply.get("plates", []) if p["index"] == plate.index), {})
+    outcome = result.get("outcome")
+    if outcome == "cancelled":
+        raise RuntimeError(tr("Slicing was cancelled.", "切片已取消"))
+    if outcome != "ok" or reply.get("status") != "done":
+        detail = result.get("error") or outcome or reply.get("status")
+        raise RuntimeError(tr(f"Slicing did not finish. {detail}", f"切片未完成：{detail}"))
+    # Orca's "too close to others" check compares convex hulls, so any interlocked
+    # layout triggers it. Conflicting toolpaths are reported separately.
+    ignored = {n["text"] for n in command(host, "app_state").get("notifications", [])
+               if n.get("type") == _VALIDATE_WARNING}
+    warnings = [n for n in reply.get("notifications", [])
+                if n["text"] not in ignored and not n["text"].startswith("OrcaNest")]
+    return {**result, "warnings": len(warnings)}
+
+
+def has_scripts(host) -> bool:
+    """Exporting G-code runs the user's post-processing scripts. Call on the UI thread."""
+    return bool(str(host.preset_bundle().full_config_value("post_process") or "").strip(' ";[]'))
+
+
+def measure_plate(host, rows, plate: Plate, projections) -> dict:
+    """Slice the plate as it stands and measure its brim and support."""
+    from .measure import measure
+    wait_for_main_window(host)
+    if current_plate(host) != plate or inventory(host) != rows:
+        raise RuntimeError(_changed())
+    tab = command(host, "app_state")["tab"]
+    path = os.path.join(host.plugin.storage(), "orcanest-measure.gcode")
+    try:
+        slice_plate(host, plate)
+        command(host, "project_export", wait=600, format="gcode", path=path, plates=plate.index, overwrite=True)
+        # The main window stays usable while slicing.
+        if inventory(host) != rows:
+            raise RuntimeError(_changed())
+        return measure(path, projections)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        show_tab(host, tab)

@@ -1,0 +1,105 @@
+"""One-sided reserves in millimetres, keyed by the object's ID on the plate."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from collections import Counter
+
+import numpy as np
+
+from .i18n import tr
+
+MAX_CLEARANCE = 50.0
+
+
+def parse(values, objects) -> dict[str, float]:
+    if not isinstance(values, dict) or not values.keys() <= objects.keys():
+        raise ValueError(tr("Invalid object for extra clearance.", "额外预留对应的零件无效"))
+    result = {}
+    for oid, value in values.items():
+        if type(value) not in (int, float) or not 0 <= value <= MAX_CLEARANCE:
+            raise ValueError(tr(f"Extra clearance must be 0–{MAX_CLEARANCE:g} mm.",
+                                f"额外预留必须在 0–{MAX_CLEARANCE:g} mm 之间"))
+        result[oid] = float(value)
+    return result
+
+
+def brim_estimate(settings: dict) -> float | None:
+    """Only an explicit outer brim has a usable nominal width."""
+    if settings.get("brim_type") not in ("outer_only", "outer_and_inner"):
+        return None
+    try:
+        width = float(settings["brim_width"])
+        gap = float(settings["brim_object_gap"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if width > 0 and gap >= 0 and width + gap <= MAX_CLEARANCE:
+        return round(width + gap, 6)
+    return None
+
+
+def _identity(project, obj) -> str:
+    # IDs may be reassigned on reloading a 3MF. A name alone is also ambiguous.
+    digest = hashlib.sha256(obj.name.encode("utf-8"))
+    for component in obj.components:
+        vertices, triangles = project.meshes[component.objectid]
+        for array in (vertices, triangles, component.transform):
+            digest.update(str(array.shape).encode())
+            digest.update(np.ascontiguousarray(array).view(np.uint8))
+    return digest.hexdigest()
+
+
+def _pose(obj) -> list:
+    # Ignore translation, copy count and rotations about Z introduced by nesting.
+    # The Gram matrix, transformed Z row and handedness retain tilt/scale/mirror.
+    poses = set()
+    for item in obj.items:
+        if item.printable:
+            m = item.transform[:3, :3]
+            poses.add(tuple(np.round(np.r_[(m.T @ m).ravel(), m[2], np.sign(np.linalg.det(m))], 6).tolist()))
+    return [list(p) for p in sorted(poses)]
+
+
+class Memory:
+    """Persist unambiguous saved objects. Keep untitled and duplicate objects session-local."""
+
+    def __init__(self, project, path: str, config: dict, temporary: dict):
+        saved = config.get("clearances")
+        self.saved = saved.copy() if isinstance(saved, dict) else {}
+        self.keys = {}
+        self.values = {}
+        self.changed_pose = set()
+        plate = project.plate.index
+        identities = {oid: _identity(project, obj) for oid, obj in project.objects.items()}
+        counts = Counter(identities.values())
+        for oid, identity in identities.items():
+            if path and os.path.isabs(path) and counts[identity] == 1:
+                key = hashlib.sha256(f"{os.path.normcase(os.path.normpath(path))}\0{plate}\0{identity}".encode()).hexdigest()
+                store = self.saved
+            else:
+                key = (project.stamp[0], plate, oid, identity)
+                store = temporary
+            pose = _pose(project.objects[oid])
+            self.keys[oid] = (store, key, pose)
+            entry = store.get(key)
+            if not isinstance(entry, dict):
+                continue
+            try:
+                value = parse({oid: entry.get("mm")}, project.objects)[oid]
+            except ValueError:
+                continue
+            self.values[oid] = value
+            if entry.get("pose") != pose:
+                self.changed_pose.add(oid)
+
+    def update(self, values: dict[str, float]):
+        for oid, value in values.items():
+            store, key, pose = self.keys[oid]
+            store.pop(key, None)
+            if value:
+                store[key] = {"mm": value, "pose": pose}
+            self.values[oid] = value
+            # Keep the plugin's preference file bounded across projects.
+            while len(store) > 1000:
+                store.pop(next(iter(store)))

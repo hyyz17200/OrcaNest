@@ -1,0 +1,1202 @@
+"""Plugin glue tested against a stub of Orca's embedded ``orca`` module."""
+
+import importlib
+import json
+import sys
+import threading
+import time
+import copy
+from types import SimpleNamespace as NS
+import numpy as np
+import types
+
+import pytest
+
+
+class _Win:
+    def __init__(self, **kw):
+        self.kw, self.posted, self.open = kw, [], True
+
+    def post(self, obj):
+        self.posted.append(obj)
+
+    def close(self):
+        self.open = False
+        self.kw["on_close"]()
+
+    def is_open(self):
+        return self.open
+
+
+def _fake_orca():
+    orca = types.ModuleType("orca")
+    reg = {"caps": [], "plugins": [], "perms": None, "windows": []}
+
+    class base:
+        pass
+
+    class ScriptPluginCapabilityBase:
+        def __init__(self, *a, **k):
+            pass
+
+        def get_config(self):
+            return reg.get("config", "{}")
+
+        def save_config(self, config):
+            reg["config"] = config
+            return True
+
+    class ExecutionResult:
+        @staticmethod
+        def success(message="", data=""):
+            return ("ok", message)
+
+        skipped = success
+
+    def create_window(**kw):
+        w = _Win(**kw)
+        reg["windows"].append(w)
+        return w
+
+    class _Bundle:
+        def full_config_value(self, k):
+            return {"printable_area": "0x0,256x0,256x256,0x256", "bed_exclude_area": "0x0",
+                    **reg.get("settings", {})}.get(k)
+
+    orca.base = base
+    orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=ScriptPluginCapabilityBase)
+    orca.ExecutionResult = ExecutionResult
+    orca.plugin = lambda cls: reg["plugins"].append(cls) or cls
+    orca.register_capability = lambda cls: reg["caps"].append(cls)
+    orca.request_permissions = lambda **kw: reg.__setitem__("perms", kw)
+    reg.update(calls=[], errors=[], closed=False, plate=0, current=0, origin=[0, 0],
+               first_origin=[0, 0], locked=False, other_plates={})
+    matrix = np.eye(4)
+    matrix[:3, 3] = [100, 100, 5]
+    matrix[:2, :2] = [[0, -1], [1, 0]]
+    reg["matrix"] = matrix
+    v = np.array([[-5., -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]])
+    reg["vertices"] = v
+    mesh = NS(vertices=lambda: v, triangles=lambda: np.array([[0, 1, 2], [0, 2, 3]]))
+    vol = NS(id=lambda: 64, matrix=lambda: np.eye(4), is_model_part=lambda: True, config_keys=lambda: [],
+             facets_count=lambda: 2, mesh=lambda: mesh)
+    inst = NS(id=lambda: 55, matrix=matrix.copy, printable=True, offset=lambda: matrix[:3, 3],
+              rotation=lambda: (0, 0, np.pi/2), scaling_factor=lambda: (1, 1, 1), mirror=lambda: (1, 1, 1))
+    reg["instances"] = [inst]
+    obj = NS(id=lambda: 42, name="square", printable=True, instances=lambda: reg["instances"], volumes=lambda: [vol],
+             config_keys=lambda: list(reg.get("overrides", {})), config_value=lambda k: reg["overrides"][k])
+    model = NS(current_plate_index=lambda: reg["current"], id=lambda: 1, objects=lambda: [obj])
+    items = [dict(index=0, id=55, scale=[1,1,1], mirrored=False, printable=True, offset=[100, 100, 5], rotation_deg=[0, 0, 90])]
+    reg["items"] = items
+
+    def call(name, args):
+        reg["calls"].append((name, args))
+        if name == "app_state":
+            return dict(tab="prepare", plates={"current": reg["current"]}, printer_technology="FFF",
+                        selection=dict(objects=[0]), project=dict(name="Unsaved", path=reg.get("path", "")),
+                        notifications=reg.get("notifications", []))
+        if name == "plate_list":
+            return {"items": [dict(index=i, name="", current=i == reg["current"], locked=reg["locked"],
+                                   origin=reg["origin"] if i else reg["first_origin"], print_sequence="by layer",
+                                   wipe_tower=[10 + i*50, 200]) for i in range(3)]}
+        if name == "view_set":
+            assert not reg["windows"][-1].open and args == {"tab": "prepare"}
+            return args
+        if name == "app_wait":
+            return {"satisfied": True}
+        if name == "object_list":
+            groups = {}
+            for item in items:
+                owner = reg["other_plates"].get(item["id"], reg["plate"])
+                groups.setdefault(owner, []).append(copy.deepcopy(item))
+            parts = reg.get("parts", [{"type": "part", "filament": 1}])
+            return dict(plates=[dict(index=p, objects=[dict(index=0, id=42, parts=parts, instances=g)])
+                                for p, g in groups.items()], outside=[])
+        assert not reg["windows"][-1].open
+        if name in ("undo", "plate_slice", "project_export"):
+            return reg[name](args)
+        assert args["object_id"] == 42 and args["object"] == 0
+        if name == "object_set_instances" and reg.get("fail") == "count":
+            raise RuntimeError("failure")
+        reg["history"].append((items, copy.deepcopy(items)))
+        if name == "object_set_instances":
+            del items[args["count"]:]
+            items.extend(dict(items[0], index=i, id=55+i) for i in range(len(items), args["count"]))
+            return {"instances": len(items)}
+        assert name == "object_transform"
+        i = args["instance"]
+        if reg.get("fail") == i:
+            if not reg.get("fail_late"):
+                reg["history"].pop()
+            raise RuntimeError("failure")
+        assert args["instance_id"] == items[i]["id"]
+        items[i].update(offset=args["position"], rotation_deg=args["rotate"])
+        return {"plate": reg["plate"], "offset": args["position"]}
+
+    def undo(args):
+        assert args == {"history": "project"}
+        if reg["history"] and not reg.get("stuck"):
+            store, old = reg["history"].pop()
+            store[:] = old
+        return {"level": "success"}
+
+    def plate_slice(args):
+        assert args["plates"] == reg["plate"]
+        return dict(status="done", plates=[dict(index=reg["plate"], outcome="ok", time="1h 2m", filament_g=12.34)])
+
+    def project_export(args):
+        assert args["format"] == "gcode" and args["overwrite"]
+        with open(args["path"], "w", encoding="utf-8") as file:
+            file.write(reg["gcode"])
+        return {"export": "ok"}
+
+    reg.update(history=[], undo=undo, plate_slice=plate_slice, project_export=project_export, notes=[])
+    progress = NS(update=lambda *a: True, close=lambda: reg.update(closed=True))
+    orca.host = NS(app_language=lambda: "zh_CN", ui=NS(create_window=create_window, WINDOW_MODAL=1,
+                         create_progress_dialog=lambda *args: progress,
+                         message=lambda *args, **kw: reg["errors"].append(args[0]),
+                         push_notification=lambda *args: reg["notes"].append(args),
+                         NotificationLevel=NS(HintNotificationLevel="hint", WarningNotificationLevel="warning",
+                                              RegularNotificationLevel="regular")),
+                   plugin=NS(storage=lambda: reg["storage"]),
+                   tools=NS(call=call), preset_bundle=lambda: _Bundle(), model=lambda: model)
+    return orca, reg
+
+
+@pytest.fixture
+def plugin_mod(monkeypatch):
+    orca, reg = _fake_orca()
+    monkeypatch.setitem(sys.modules, "orca", orca)
+    for m in [m for m in sys.modules if m.startswith("orcanest")]:
+        monkeypatch.delitem(sys.modules, m)
+    pkg = importlib.import_module("orcanest")
+    yield pkg, reg
+    for m in [m for m in sys.modules if m.startswith("orcanest")]:
+        sys.modules.pop(m, None)
+
+
+def _wait(win, kind, timeout=60):
+    t = time.time()
+    while time.time() - t < timeout:
+        for m in win.posted:
+            if m["type"] == kind:
+                return m
+            if m["type"] == "error":
+                raise AssertionError(m["message"])
+        time.sleep(0.05)
+    raise AssertionError(f"no {kind} message; got {[m['type'] for m in win.posted]}")
+
+
+def opened(plugin_mod):
+    pkg, reg = plugin_mod
+    assert pkg.OrcaNestPlugin in reg["plugins"]
+    pkg.OrcaNestPlugin().register_capabilities()
+    assert reg["perms"] == {"threading": True, "tools": True}
+    assert reg["caps"] == [pkg.OrcaNestScript]
+    cap = pkg.OrcaNestScript()
+    return cap, open_window(cap, reg), reg
+
+
+def open_window(cap, reg):
+    cap.execute()
+    win = reg["windows"][-1]
+    assert win.kw["style"] == 1
+    win.kw["on_message"]({"type": "ready"})
+    return win
+
+
+def solved(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    assert _wait(win, "loaded")["objects"][0]["eligible"]
+    session.join()
+    reg["vertices"][:] = 0  # solver must own a copy
+    win.kw["on_message"]({"type": "start", "recipe": {"42": 1},
+                          "params": {"max_count": 12, "time_limit": 2}})
+    result = _wait(win, "result")
+    session.join()
+    assert "<svg" in _wait(win, "preview")["svg"]
+    assert result["count"] == len(result["poses"]) == 12 and result["valid"]
+    return cap, win, reg
+
+
+def wait_closed(cap):
+    for _ in range(200):
+        if cap.active is None:
+            return
+        time.sleep(.01)
+    pytest.fail("worker did not exit")
+
+
+def test_plugin_registration_and_flow(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    places = cap.active.session.result.placements
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    wait_closed(cap)
+    assert not reg["errors"] and reg["closed"]
+    assert len(reg["items"]) == 12
+    for inst, p in zip(reg["items"], places):
+        assert inst["offset"] == pytest.approx([p.x, p.y, 5])
+        assert inst["rotation_deg"] == pytest.approx([0, 0, 90+p.angle])
+
+
+def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    from orcanest.nesting import Nester
+    from orcanest.project3mf import Placement
+
+    waiting = threading.Event()
+
+    def burst(solver):
+        layout = [Placement(90, 12 + i % 10 * 20, 12 + i // 10 * 20) for i in range(70)]
+        solver._improve(layout[:1], "first")
+        solver._improve(layout[:15], "better")
+        solver._improve(layout + [layout[-1]], "best with one overlap")
+        waiting.set()
+        solver.cancel.wait(5)
+
+    monkeypatch.setattr(Nester, "_search", burst)
+    send = win.kw["on_message"]
+    send({"type": "start", "recipe": {"42": 1}, "params": {"max_count": 100}})
+    try:
+        assert waiting.wait(3)
+        assert session.busy and session.result is None
+        assert any(m["type"] == "log" and "当前最佳" in m["line"] for m in win.posted)
+        preview = _wait(win, "preview")
+        assert 'id="part"' in preview["svg"] and 'id="copies"' in preview["svg"]
+        snapshots = [m["poses"] for m in win.posted if m["type"] == "progress"]
+        assert [len(p) for p in snapshots] == [1, 15, 71]
+        assert snapshots[-1][-1] == [192, 132, 90, 0]
+        assert len(reg["items"]) == 1
+    finally:
+        send({"type": "cancel"})
+        session.join()
+    result = _wait(win, "result")
+    assert result["valid"] and result["solver_count"] == 71
+    assert len(result["poses"]) == result["count"] == 70
+    assert result["poses"] == snapshots[-1][:-1]
+    win.close()
+    wait_closed(cap)
+
+
+def test_bad_params_reported(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"spacing": "-1"}})
+    assert win.posted[-1]["message"] == "「模型间距 (mm)」必须在 0 到 50 之间"
+    win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"margin": ""}})
+    assert win.posted[-1]["message"] == "「热床边距 (mm)」请输入数字"
+    win.close()
+    wait_closed(cap)
+    assert all(not name.startswith("object_t") for name, _ in reg["calls"])
+
+
+def test_changed_model_blocks_apply(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    reg["matrix"][0, 3] += 1
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    assert win.posted[-1]["type"] == "error"
+    win.close()
+    wait_closed(cap)
+    assert len(reg["items"]) == 1
+
+
+def test_change_during_modal_handoff(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    reg["items"][0]["id"] += 1
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    wait_closed(cap)
+    assert reg["closed"] and reg["errors"] and len(reg["items"]) == 1
+
+
+def test_partial_failure_stops_and_unlocks(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    reg.update(fail=3, stuck=True)
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    wait_closed(cap)
+    assert reg["closed"] and "3/12" in reg["errors"][0]
+    assert sum(name == "object_transform" for name, _ in reg["calls"]) == 4
+    assert not reg["notes"]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_failed_apply_is_rolled_back_without_touching_earlier_history(plugin_mod, late):
+    cap, win, reg = solved(plugin_mod)
+    before = copy.deepcopy(reg["items"])
+    user = (reg["items"], [dict(before[0], offset=[1, 2, 3])])  # an edit the user made earlier
+    reg["history"].append(user)
+    reg.update(fail=3, fail_late=late)
+    win.kw["on_message"](dict(type="apply", **REQUEST))
+    wait_closed(cap)
+    assert "已恢复" in reg["errors"][0] and reg["closed"]
+    assert reg["items"] == before and reg["history"] == [user]
+    # Nothing changed in the end, so the layout is still on offer.
+    del reg["fail"]
+    win, kinds = reopened(cap, reg)
+    assert "restore" in kinds and "result" in kinds
+    win.kw["on_message"](dict(type="apply", **REQUEST))
+    wait_closed(cap)
+    assert len(reg["items"]) == 12
+
+
+def test_unfinished_call_is_not_rolled_back(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    host = sys.modules["orca"].host
+    real = host.tools.call
+
+    def call(name, args):
+        if name == "object_transform" and args["instance"] == 2:
+            return dict(status="blocked_by_dialog", job="j9")
+        return real(name, args)
+
+    host.tools.call = call
+    win.kw["on_message"](dict(type="apply", **REQUEST))
+    wait_closed(cap)
+    assert "j9" in reg["errors"][0] and "2/12" in reg["errors"][0]
+    assert not any(name == "undo" for name, _ in reg["calls"])
+
+
+def applied(plugin_mod, **extra):
+    cap, win, reg = solved(plugin_mod)
+    before = copy.deepcopy(reg["items"])
+    win.kw["on_message"](dict(type="apply", **REQUEST, **extra))
+    wait_closed(cap)
+    assert not reg["errors"] and len(reg["items"]) == 12
+    return cap, reg, before
+
+
+def until(check):
+    for _ in range(300):
+        if check():
+            return
+        time.sleep(.01)
+    pytest.fail("timed out")
+
+
+def test_undo_link_takes_the_whole_layout_back(plugin_mod):
+    cap, reg, before = applied(plugin_mod)
+    level, text, link, click = reg["notes"].pop()
+    assert (level, link) == ("hint", "撤销排版") and "12 件" in text
+    assert click() is True
+    until(lambda: reg["notes"])
+    assert reg["items"] == before and not reg["errors"] and not reg["history"]
+    assert "已撤销" in reg["notes"][0][1]
+    count = len(reg["calls"])
+    click()  # a second click does nothing
+    time.sleep(.05)
+    assert len(reg["calls"]) == count
+
+
+def test_undo_link_refuses_after_later_edits(plugin_mod):
+    cap, reg, before = applied(plugin_mod)
+    reg["items"][5]["offset"] = [1, 1, 5]
+    reg["notes"][0][3]()
+    until(lambda: reg["errors"])
+    assert "Ctrl+Z" in reg["errors"][0] and len(reg["items"]) == 12
+    assert not any(name == "undo" for name, _ in reg["calls"])
+    assert cap.active is None
+
+
+def test_apply_and_slice_reports_statistics(plugin_mod):
+    cap, reg, before = applied(plugin_mod, slice=True)
+    level, text, *_ = reg["notes"][0]
+    assert level == "hint" and "1h 2m" in text and "12.3 g" in text
+    names = [name for name, _ in reg["calls"]]
+    assert names.index("plate_slice") > len(names) - 1 - names[::-1].index("object_transform")
+
+
+def test_convex_hull_spacing_warning_is_not_reported(plugin_mod):
+    # Orca raises it for every interlocked layout.
+    close = dict(level="warning", text="square is too close to others")
+    plugin_mod[1]["plate_slice"] = lambda args: dict(
+        status="done", plates=[dict(index=0, outcome="ok", time="5m", filament_g=1)], notifications=[close])
+    plugin_mod[1]["notifications"] = [dict(close, type=9)]
+    cap, reg, before = applied(plugin_mod, slice=True)
+    level, text, *_ = reg["notes"][0]
+    assert level == "hint" and "5m" in text and "警告" not in text
+
+
+@pytest.mark.parametrize("reply, expected", [
+    (dict(status="done", plates=[dict(index=0, outcome="cancelled")]), "切片已取消"),
+    (dict(status="done", plates=[dict(index=0, outcome="error", error="boom")]), "boom"),
+    (dict(status="superseded", plates=[]), "superseded"),
+    (dict(status="done", plates=[dict(index=0, outcome="ok", time="5m", filament_g=1)],
+          notifications=[dict(level="warning", text="Conflicts of G-code paths")]), "警告"),
+])
+def test_slice_problems_keep_layout_and_undo_link(plugin_mod, reply, expected):
+    plugin_mod[1]["plate_slice"] = lambda args: reply
+    cap, reg, before = applied(plugin_mod, slice=True)
+    level, text, _, click = reg["notes"].pop()
+    assert level == "warning" and expected in text
+    click()
+    until(lambda: reg["items"] == before)
+
+
+def ring(kind, x0, y0, x1, y1, width=.4):
+    """One closed rectangle of a feature."""
+    path = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
+    return "\n".join([f"G1 X{x0} Y{y0} F900", f"; FEATURE: {kind}", f"; LINE_WIDTH: {width}",
+                      *(f"G1 X{x} Y{y} E1" for x, y in path[1:])]) + "\n"
+
+
+SQUARE_GCODE = ("M83\n" + ring("Brim", 90, 90, 110, 110) + "; printing object square id:0 copy 0\n"
+                + ring("Outer wall", 95.2, 95.2, 104.8, 104.8) + "; stop printing object square id:0 copy 0\n")
+
+
+def measured(plugin_mod, tmp_path, params, gcode=SQUARE_GCODE):
+    """Open, ask for a measurement, and return the window that opens afterwards."""
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    reg.update(storage=str(tmp_path), gcode=gcode)
+    first = cap.active
+    win.kw["on_message"](dict(type="measure", recipe={"42": 2}, params=params))
+    until(lambda: cap.active is not first and len(reg["windows"]) == 2 or reg["errors"])
+    assert not reg["errors"]
+    win = reg["windows"][-1]
+    win.kw["on_message"]({"type": "ready"})
+    cap.active.session.join()
+    return cap, win, reg
+
+
+def test_measure_fills_reserves_and_reopens(plugin_mod, tmp_path):
+    cap, win, reg = measured(plugin_mod, tmp_path, dict(spacing="4", clearances={"42": 1}))
+    restore = _wait(win, "restore")
+    assert restore["recipe"] == {"42": 2} and restore["params"]["spacing"] == "4"
+    # Corner of the brim: 5 mm out on both axes, plus half a line.
+    assert restore["params"]["clearances"] == {"42": 7.3}
+    assert "Brim 7.3" in restore["notes"][0] and "1 → 7.3 mm" in restore["notes"][0]
+    assert _wait(win, "loaded")["objects"][0]["clearance"] == 7.3
+    assert not list(tmp_path.iterdir()) and len(reg["items"]) == 1
+    names = [name for name, _ in reg["calls"]]
+    assert names.index("plate_slice") < names.index("project_export") < names.index("view_set")
+    win.close()
+    wait_closed(cap)
+
+
+def test_measure_keeps_a_result_it_does_not_change(plugin_mod, tmp_path):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    reg.update(storage=str(tmp_path), gcode=SQUARE_GCODE)
+    request = dict(recipe={"42": 1}, params=dict(max_count=3, time_limit=1, clearances={"42": 7.3}))
+    win.kw["on_message"](dict(type="start", **request))
+    cap.active.session.join()
+    first = cap.active
+    win.kw["on_message"](dict(type="measure", **request))
+    until(lambda: cap.active is not first and len(reg["windows"]) == 2)
+    win = reg["windows"][-1]
+    win.kw["on_message"]({"type": "ready"})
+    cap.active.session.join()
+    assert _wait(win, "result")["count"] == 3
+    win.kw["on_message"](dict(type="apply", **request))
+    wait_closed(cap)
+    assert not reg["errors"] and len(reg["items"]) == 3
+
+
+@pytest.mark.parametrize("problem, expected", [
+    ("cancelled", "切片已取消"), ("shifted", "对不上"), ("edited", "已变化")])
+def test_failed_measurement_returns_to_the_same_inputs(plugin_mod, tmp_path, problem, expected):
+    pkg, reg = plugin_mod
+    gcode = SQUARE_GCODE
+    real = reg["plate_slice"]
+    if problem == "cancelled":
+        reg["plate_slice"] = lambda args: dict(status="done", plates=[dict(index=0, outcome="cancelled")])
+    elif problem == "shifted":
+        gcode = gcode.replace("X95.2", "X45.2").replace("X104.8", "X54.8")
+    else:
+        def edit(args):
+            reg["items"][0]["offset"][0] = reg["matrix"][0, 3] = 130
+            return real(args)
+        reg["plate_slice"] = edit
+    cap, win, reg = measured(plugin_mod, tmp_path, dict(spacing="4", clearances={"42": 1}), gcode)
+    assert expected in _wait(win, "notice")["text"]
+    assert win.posted[-1]["type"] == "notice"
+    if problem == "edited":
+        assert not any(m["type"] == "restore" for m in win.posted)
+    else:
+        assert _wait(win, "restore")["params"] == dict(spacing="4", clearances={"42": 1})
+    win.close()
+    wait_closed(cap)
+
+
+def test_post_processing_scripts_block_measuring(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    reg["settings"] = {"post_process": '"C:/upload.bat"'}
+    win.kw["on_message"](dict(type="measure", recipe={"42": 1}, params={}))
+    assert "后处理脚本" in win.posted[-1]["text"] and win.open
+    win.close()
+    wait_closed(cap)
+    assert not any(name == "plate_slice" for name, _ in reg["calls"])
+
+
+def test_off_plate_not_target(plugin_mod):
+    plugin_mod[1]["plate"] = 1
+    cap, win, reg = opened(plugin_mod)
+    assert "第 1 盘" in win.posted[-1]["message"]
+    win.close()
+    wait_closed(cap)
+
+
+@pytest.mark.parametrize("plate, shift", [(1, (307.2, 0)), (2, (0, -307.2)), (2, (307.2, -307.2))])
+def test_plate_local_geometry_and_world_positions(plugin_mod, plate, shift):
+    reg = plugin_mod[1]
+    reg.update(plate=plate, current=plate, first_origin=[-128, -128],
+               origin=[s - 128 for s in shift])
+    reg["matrix"][:2, 3] += shift
+    reg["items"][0]["offset"] = reg["matrix"][:3, 3].tolist()
+    cap, win, reg = solved(plugin_mod)
+    assert _wait(win, "init")["plate"] == f"第 {plate+1} 盘"
+    project = cap.active.session.project
+    assert project.project_settings["wipe_tower_x"] == 10 + plate * 50
+    assert project.objects["42"].items[0].transform[:2, 3] == pytest.approx([100, 100])
+    places = cap.active.session.result.placements
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    wait_closed(cap)
+    assert not reg["errors"]
+    for inst, point in zip(reg["items"], places):
+        assert inst["offset"] == pytest.approx([point.x + shift[0], point.y + shift[1], 5])
+
+
+@pytest.mark.parametrize("key,value", [("locked", True), ("current", 1), ("first_origin", [50, 0])])
+def test_changed_plate_blocks_write(plugin_mod, key, value):
+    reg = plugin_mod[1]
+    reg.update(plate=2, current=2)
+    cap, win, reg = solved(plugin_mod)
+    reg[key] = value
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    # A switched plate is detected before closing the preview. Locks and
+    # origins can only be read by the worker once the modal has closed.
+    if key == "current":
+        assert "已变化" in _wait(win, "error")["message"]
+        win.close()
+    wait_closed(cap)
+    if key != "current":
+        assert reg["errors"] and reg["closed"]
+    assert not any(name in ("object_transform", "object_set_instances") for name, _ in reg["calls"])
+
+
+def add_sibling(reg, plate):
+    n = len(reg["items"])
+    sibling = copy.copy(reg["instances"][0])
+    sibling.id = lambda: 55 + n
+    reg["instances"].append(sibling)
+    reg["items"].append(dict(reg["items"][0], id=55+n, index=n))
+    reg["other_plates"][55+n] = plate
+
+
+def test_only_local_instances_are_moved(plugin_mod):
+    reg = plugin_mod[1]
+    reg.update(plate=1, current=1)
+    add_sibling(reg, 1)
+    add_sibling(reg, 2)
+    reg["other_plates"][55] = 0
+    old = copy.deepcopy(reg["items"])
+    cap, win, reg = solved(plugin_mod)
+    assert _wait(win, "loaded")["objects"][0]["instances"] == 1
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    wait_closed(cap)
+    assert not reg["errors"]
+    assert len(reg["items"]) == 14
+    assert all(reg["items"][i] == old[i] for i in [0, 2])
+    assert [a["instance"] for name, a in reg["calls"] if name == "object_transform"] == [1, *range(3, 14)]
+
+
+def test_shrink_never_deletes_another_plates_instance(plugin_mod):
+    reg = plugin_mod[1]
+    for _ in range(12):
+        add_sibling(reg, 0)
+    add_sibling(reg, 1)
+    cap, win, reg = solved(plugin_mod)
+    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
+    assert "其他盘" in _wait(win, "error")["message"]
+    assert len(reg["items"]) == 14
+    win.close()
+    wait_closed(cap)
+
+
+def test_preferences_survive_close_without_solving_and_ignore_tower(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    settings = dict(max_count=14, spacing=2.3, margin=4, time_limit=25, rotation_step=180)
+    win.kw["on_message"]({"type": "preferences", "params": dict(settings, avoid_prime_tower=True, object=42)})
+    win.kw["on_message"]({"type": "preferences", "params": {"spacing": "", "rotation_step": 57}})
+    win.close()
+    wait_closed(cap)
+    assert json.loads(reg["config"]) == {"params": settings}
+    win = open_window(cap, reg)
+    cap.active.session.join()
+    assert _wait(win, "init")["params"] == settings
+    win.close()
+    wait_closed(cap)
+
+
+def test_preferences_use_valid_fields_only(plugin_mod):
+    pkg, reg = plugin_mod
+    reg["config"] = json.dumps({"params": {"margin": -5, "spacing": 2.5, "time_limit": "NaN",
+                                         "max_count": 5.6, "rotation_step": 123, "avoid_prime_tower": True},
+                                "other": 17})
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    assert _wait(win, "init")["params"] == {"spacing": 2.5}
+    win.kw["on_message"]({"type": "preferences", "params": {"time_limit": 50}})
+    win.close()
+    wait_closed(cap)
+    assert json.loads(reg["config"]) == {"params": {"spacing": 2.5, "time_limit": 50}, "other": 17}
+
+
+@pytest.mark.parametrize("enabled, parts, settings, overrides, expected", [
+    (True, [1], {}, {}, False),
+    (True, [2, 2], {}, {}, False),
+    (True, [1, 2], {}, {}, True),
+    (False, [1, 2], {}, {}, False),
+    (True, [1, 5], {}, {}, False),
+    (True, [1], {"enable_support": "0", "support_filament": "2"}, {}, False),
+    (True, [1], {"enable_support": "1", "support_interface_filament": "2"}, {}, True),
+    (True, [1], {"enable_support": "1", "support_filament": "2"}, {"enable_support": "0"}, False),
+    (True, [2], {}, {"outer_wall_filament_id": "1"}, True),
+    (True, [1], {"brim_type": "no_brim", "brim_filament_id": "2"}, {}, False),
+])
+def test_tower_uses_print_assignments(plugin_mod, enabled, parts, settings, overrides, expected):
+    reg = plugin_mod[1]
+    reg["settings"] = dict(settings, enable_prime_tower=str(int(enabled)), filament_colour="#000000;#ffffff")
+    reg["parts"] = [dict(type="part", filament=slot) for slot in parts]
+    reg["overrides"] = overrides
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    loaded = _wait(win, "loaded")
+    assert loaded["avoid_prime_tower"] is expected
+    assert loaded["bed"]["prime_tower"] is enabled
+    win.close()
+    wait_closed(cap)
+
+
+def test_painting_counts_and_helpers_do_not(plugin_mod):
+    reg = plugin_mod[1]
+    reg["settings"] = dict(enable_prime_tower="1")
+    reg["parts"] = [dict(type="part", filament=1, painted={"mmu": {"2": 15}}),
+                    dict(type="support_blocker", filament=3), dict(type="negative", filament=4)]
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    assert _wait(win, "loaded")["filaments"] == [1, 2]
+    assert _wait(win, "loaded")["avoid_prime_tower"]
+    win.close()
+    wait_closed(cap)
+
+
+def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False):
+    """Add a distinct template, stable IDs and a separate instance list to fake Orca."""
+    host = pkg.plugin.orca.host
+    model = host.model()
+    objects = model.objects()
+    idx = len(objects)
+    original_call = host.tools.call
+    instances, items = [], []
+    for i, (x, y) in enumerate(positions):
+        uid = oid * 1000 + i
+        matrix = np.eye(4)
+        matrix[:3, 3] = [x, y, 9]
+        instances.append(NS(id=lambda n=uid: n, matrix=matrix.copy, printable=True,
+                            offset=lambda m=matrix: m[:3, 3], rotation=lambda: (0, 0, 0),
+                            scaling_factor=lambda: (1, 1, 1), mirror=lambda: (1, 1, 1)))
+        items.append(dict(index=i, id=uid, scale=[1, 1, 1], mirrored=False, printable=True,
+                          offset=[x, y, 9], rotation_deg=[0, 0, 0]))
+    mesh = NS(vertices=lambda: np.array([[0., 0, 0], [width, 0, 0], [width, height, 0], [0, height, 0]]),
+              triangles=lambda: np.array([[0, 1, 2], [0, 2, 3]]))
+    vol = NS(id=lambda: 1000+oid, matrix=lambda: np.eye(4), is_model_part=lambda: True, config_keys=lambda: [],
+             facets_count=lambda: 2, mesh=lambda: mesh)
+    objects.append(NS(id=lambda: oid, name=name, printable=True, instances=lambda: instances,
+                      volumes=lambda: [vol], config_keys=lambda: []))
+    model.objects = lambda: objects
+
+    def call(action, args):
+        if action == "object_list":
+            data = original_call(action, args)
+            for i, item in enumerate(items):
+                plate = 1 if other_plate and i == len(positions)-1 else 0
+                data["plates"].append(dict(index=plate, objects=[dict(index=idx, id=oid, parts=[],
+                                                                     instances=[copy.deepcopy(item)])]))
+            return data
+        if args.get("object_id") != oid:
+            return original_call(action, args)
+        assert args["object"] == idx and not reg["windows"][-1].open
+        reg["history"].append((items, copy.deepcopy(items)))
+        reg["calls"].append((action, args))
+        if action == "object_set_instances":
+            del items[args["count"]:]
+            items.extend(dict(items[0], index=i, id=oid*1000+i) for i in range(len(items), args["count"]))
+            return {}
+        assert action == "object_transform"
+        item = items[args["instance"]]
+        assert item["id"] == args["instance_id"]
+        item.update(offset=args["position"], rotation_deg=args["rotate"])
+        return dict(plate=0, offset=args["position"])
+
+    host.tools.call = call
+    return items
+
+
+def test_full_kit_and_fixed_model(plugin_mod):
+    pkg, reg = plugin_mod
+    clips = add_model(pkg, reg, 7, "clip", 17, 6, [(5, 60), (5, 75)])
+    lids = add_model(pkg, reg, 91, "lid", 18, 22, [(150, 110)])
+    fixed = add_model(pkg, reg, 92, "fixed", 40, 40, [(5, 5)])
+    before = copy.deepcopy(fixed)
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    loaded = _wait(win, "loaded")
+    assert [o["instances"] for o in loaded["objects"]] == [1, 2, 1, 1]
+    assert loaded["svg"].count("<use ") == 5
+    request = dict(recipe={"7": 2, "42": 1, "91": 1}, params={"max_count": 5, "time_limit": 3})
+    win.kw["on_message"](dict(type="start", **request))
+    session.join()
+    result = _wait(win, "result")
+    assert result["valid"] and result["sets"] == 5 and result["count"] == 20
+    assert _wait(win, "preview")["ids"] == ["42", "7", "91"]
+    for msg in win.posted:
+        if msg["type"] in ("progress", "result"):
+            counts = [sum(p[3] == i for p in msg["poses"]) for i in range(3)]
+            assert counts == [counts[0], 2*counts[0], counts[0]] and counts[0] > 0
+    job = session.result.job
+    assert len(job.obstacles) == 1
+    assert job.obstacles[0].bounds == pytest.approx((5, 5, 45, 45))
+    win.kw["on_message"](dict(type="apply", **request))
+    wait_closed(cap)
+    assert not reg["errors"] and fixed == before
+    assert [len(reg["items"]), len(clips), len(lids)] == [5, 10, 5]
+    for index, items in enumerate([reg["items"], clips, lids]):
+        for item, pose in zip(items, [p for p in result["poses"] if p[3] == index]):
+            assert item["offset"] == pytest.approx([pose[0], pose[1], 9 if index else 5])
+            assert item["rotation_deg"][2] == pytest.approx(pose[2] + (0 if index else 90))
+
+
+def test_reserves_for_selected_and_fixed_objects(plugin_mod):
+    pkg, reg = plugin_mod
+    add_model(pkg, reg, 7, "clip", 17, 6, [(5, 60), (5, 75)])
+    fixed = add_model(pkg, reg, 92, "fixed", 40, 40, [(10, 10)])
+    before = copy.deepcopy(fixed)
+    reg["settings"] = dict(brim_type="outer_only", brim_width="5", brim_object_gap="0.1")
+    reg["overrides"] = dict(brim_width="2")
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    assert [r["brim"] for r in _wait(win, "loaded")["objects"]] == [2.1, 5.1, 5.1]
+    send = win.kw["on_message"]
+    params = dict(clearances={"7": 1, "92": 6, "42": 3}, max_count=3, time_limit=3)
+    recipe = {"7": 2, "42": 1}
+    send(dict(type="start", recipe=recipe, params=params))
+    session.join()
+    assert _wait(win, "result")["sets"] == 3
+    svg = _wait(win, "preview")["svg"]
+    assert all(f'stroke-width="{w}.0"' in svg for w in (2, 6, 12))
+    job = session.result.job
+    assert job.obstacle_clearances == (6,)
+    assert [fp.clearance for fp in job.footprints] == [3, 1]
+    assert job.obstacles[0].bounds == pytest.approx((10, 10, 50, 50))
+    assert job.solver_obstacles[0].bounds[0] <= 4.001
+    from orcanest.geometry import place
+    shapes = [(place(job.footprints[p.part].exact, p.angle, p.x, p.y),
+               job.footprints[p.part].clearance) for p in session.result.placements]
+    for i, (s, r) in enumerate(shapes):
+        assert s.distance(job.obstacles[0]) >= 6 + r + 2 - .001
+        assert s.distance(job.bed.shape.exterior) >= 3 + r - .001
+        assert all(s.distance(t) >= r + q + 2 - .001 for t, q in shapes[:i])
+    # A fixed object's change must invalidate Apply as well.
+    altered = copy.deepcopy(params)
+    altered["clearances"]["92"] = 7
+    send(dict(type="apply", recipe=recipe, params=altered))
+    assert "重新优化" in win.posted[-1]["message"] and win.open
+    send(dict(type="apply", recipe=recipe, params=params))
+    wait_closed(cap)
+    assert fixed == before and not reg["errors"]
+
+
+def test_preview_spacing_overlap_margin_and_tower_without_running_solver(plugin_mod):
+    pkg, reg = plugin_mod
+    add_model(pkg, reg, 7, "clip", 8, 6, [(111, 97)])  # gap to square = 6
+    reg["settings"] = dict(enable_prime_tower="1", prime_tower_width="25")
+    add_model(pkg, reg, 9, "near tower", 5, 5, [(40, 210)])
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    assert _wait(win, "loaded")["objects"][0]["clearance"] == 0
+
+    def inspect(revision, extras, tower=False, margin=3):
+        params = dict(clearances=extras, spacing=2, margin=margin, avoid_prime_tower=tower)
+        win.kw["on_message"](dict(type="inspect", revision=revision, params=params))
+        result = _wait(win, "inspection")
+        win.posted.remove(result)
+        assert result["revision"] == revision and not session.busy and session.result is None
+        return result
+
+    assert inspect(1, {"42": 2, "7": 2})["count"] == 0
+    gap = inspect(2, {"42": 3, "7": 2})
+    assert gap["count"] == 1 and "<circle" in gap["svg"]
+    overlap = inspect(3, {"42": 5, "7": 2})
+    assert overlap["count"] == 1 and 'fill-rule="evenodd"' in overlap["svg"]
+    assert inspect(4, {"9": 1}, tower=True)["count"] == 1
+    assert inspect(5, {"9": 1}, tower=False)["count"] == 0
+    assert inspect(6, {"9": 1}, margin=40)["count"] == 1
+    assert not any(m["type"] == "preview" for m in win.posted)
+    win.close()
+    wait_closed(cap)
+
+
+def test_reserve_rejects_invalid_input_and_unknown_ids(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    for values in ([], None, {"7": 1}, *({"42": x} for x in (-1, True, 51, "1", None, float("nan"), float("inf")))):
+        win.kw["on_message"](dict(type="start", recipe={"42": 1}, params={"clearances": values}))
+        assert "预留" in win.posted[-1]["message"] and cap.active.session.result is None
+    win.close()
+    wait_closed(cap)
+    assert not reg.get("config")
+
+
+def test_saved_clearance_scoped_by_path_plate_mesh_and_pose(plugin_mod, tmp_path):
+    pkg, reg = plugin_mod
+    path = str(tmp_path / "one.3mf")
+    reg["path"] = path
+    reg["config"] = json.dumps({"other": 12})
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    win.kw["on_message"](dict(type="preferences", params={"clearances": {"42": 3.5}}))
+    win.close()
+    wait_closed(cap)
+    assert path not in reg["config"] and json.loads(reg["config"])["other"] == 12
+
+    def reopen(value, changed=False, reset=False):
+        cap = pkg.OrcaNestScript()
+        win = open_window(cap, reg)
+        cap.active.session.join()
+        obj = _wait(win, "loaded")["objects"][0]
+        assert obj["clearance"] == value and obj["changed_pose"] is changed
+        if reset:
+            win.kw["on_message"](dict(type="preferences", params={"clearances": {"42": 0}}))
+        win.close()
+        wait_closed(cap)
+
+    reg["path"] = str(tmp_path / "two.3mf")
+    reopen(0)
+    reg.update(path=path, plate=1, current=1)
+    reopen(0)
+    reg.update(plate=0, current=0)
+    reg["vertices"][0, 0] = -7
+    reopen(0)
+    reg["vertices"][0, 0] = -5
+    reg["matrix"][:2, :2] = np.eye(2)
+    reg["matrix"][0, 3] = reg["items"][0]["offset"][0] = 101
+    reopen(3.5)
+    reg["matrix"][0, 0] = 2
+    reopen(3.5, changed=True, reset=True)
+    reopen(0)
+    assert json.loads(reg["config"]) == {"other": 12}
+
+
+def test_unsaved_reserves_persist_only_within_live_project(plugin_mod):
+    pkg, reg = plugin_mod
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    win.kw["on_message"](dict(type="preferences", params={"clearances": {"42": 4.5}}))
+    win.close()
+    wait_closed(cap)
+    assert not reg.get("config")
+    for mid, expected in [(1, 4.5), (2, 0)]:
+        pkg.plugin.orca.host.model().id = lambda: mid
+        win = open_window(cap, reg)
+        cap.active.session.join()
+        assert _wait(win, "loaded")["objects"][0]["clearance"] == expected
+        win.close()
+        wait_closed(cap)
+
+
+def test_same_name_and_geometry_keep_separate_live_values(plugin_mod, tmp_path):
+    pkg, reg = plugin_mod
+    reg["path"] = str(tmp_path / "pair.3mf")
+    add_model(pkg, reg, 7, "clip", 9, 3, [(20, 25)])
+    add_model(pkg, reg, 8, "clip", 9, 3, [(20, 35)])
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    win.kw["on_message"](dict(type="preferences", params={"clearances": {"7": 2, "8": 5}}))
+    win.close()
+    wait_closed(cap)
+    assert not reg.get("config")
+    win = open_window(cap, reg)
+    cap.active.session.join()
+    assert [o["clearance"] for o in _wait(win, "loaded")["objects"]] == [0, 2, 5]
+    win.close()
+    wait_closed(cap)
+
+
+def test_rapid_edits_coalesced_while_checking(plugin_mod, monkeypatch):
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    from orcanest import pipeline
+
+    entered, release, done = threading.Event(), threading.Event(), threading.Event()
+    seen = []
+
+    def inspect(projections, extras, *args):
+        seen.append(extras["42"])
+        entered.set()
+        assert release.wait(3)
+        if len(seen) == 2:
+            done.set()
+        return {"svg": "", "count": 0, "more": False}
+
+    monkeypatch.setattr(pipeline, "inspect_plate", inspect)
+    try:
+        for revision in (1, 2, 3):
+            session.inspect(revision, {"clearances": {"42": revision}})
+            assert entered.wait(3) and not session.busy
+        release.set()
+        assert done.wait(3) and seen == [1, 3]
+    finally:
+        release.set()
+        win.close()
+        wait_closed(cap)
+
+
+def test_fixed_conflicts_survive_optimization_preview(plugin_mod):
+    pkg, reg = plugin_mod
+    add_model(pkg, reg, 7, "clip", 9, 3, [(20, 25), (20, 35)])
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    win.kw["on_message"](dict(type="start", recipe={"42": 1},
+                              params={"clearances": {"7": 4}, "max_count": 1, "time_limit": 1}))
+    session.join()
+    assert 'id="fixed-conflicts"' in _wait(win, "preview")["svg"]
+    assert _wait(win, "result")["count"] == 1
+    win.close()
+    wait_closed(cap)
+
+
+def test_last_object_blocks_all_writes(plugin_mod):
+    pkg, reg = plugin_mod
+    add_model(pkg, reg, 7, "clip", 12, 6, [(5, 60), (5, 75), (5, 90), (300, 30)], other_plate=True)
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    request = dict(recipe={"7": 1, "42": 1}, params={"max_count": 2, "time_limit": 2})
+    win.kw["on_message"](dict(type="start", **request))
+    session.join()
+    assert _wait(win, "result")["sets"] == 2
+    win.kw["on_message"](dict(type="apply", **request))
+    assert "其他盘" in _wait(win, "error")["message"]
+    assert win.open and not any(a in ("object_set_instances", "object_transform") for a, _ in reg["calls"])
+    win.close()
+    wait_closed(cap)
+
+
+def test_batch_without_reduction_and_stale_input(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    send = win.kw["on_message"]
+    for bad in ({}, {"42": 0}, {"42": True}, {"42": 1.5}, {"42": 1001}, {"99": 1}):
+        send(dict(type="start", recipe=bad, params={}))
+        assert win.posted[-1]["type"] == "error"
+    params = {"max_count": 3, "time_limit": 2}
+    send(dict(type="start", recipe={"42": 10}, params=params))
+    session.join()
+    assert session.result.sets == 3 and session.result.count == 30
+    for recipe, changed in [({"42": 1}, params), ({"42": 10}, dict(params, margin=4))]:
+        send(dict(type="apply", recipe=recipe, params=changed))
+        assert win.open and "重新优化" in win.posted[-1]["message"]
+    win.close()
+    wait_closed(cap)
+
+
+def test_other_plates_reduce_available_sets(plugin_mod):
+    reg = plugin_mod[1]
+    add_sibling(reg, 1)
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    # 999 available slots allow only one 500-piece batch. The geometry
+    # need not fit to test the effective search limit.
+    win.kw["on_message"](dict(type="start", recipe={"42": 500}, params={"max_count": 10, "time_limit": 1}))
+    session.join()
+    assert session.result.params.max_count == 1
+    assert session.result.count == 0
+    win.close()
+    wait_closed(cap)
+
+
+def test_mixed_shrink_and_grow(plugin_mod):
+    pkg, reg = plugin_mod
+    clips = add_model(pkg, reg, 7, "clip", 12, 6, [(5, 60), (5, 75), (5, 90)])
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    request = dict(recipe={"42": 2, "7": 1}, params={"max_count": 2, "time_limit": 2})
+    win.kw["on_message"](dict(type="start", **request))
+    session.join()
+    assert _wait(win, "result")["sets"] == 2
+    win.kw["on_message"](dict(type="apply", **request))
+    wait_closed(cap)
+    assert not reg["errors"] and len(reg["items"]) == 4 and len(clips) == 2
+
+
+@pytest.mark.parametrize("counts,expected", [
+    ([12, 24, 12], [1, 2, 1]), ([6, 9], [2, 3]), ([7], [1]), ([5, 7], [5, 7])
+])
+def test_initial_recipe_is_reduced_only_on_load(plugin_mod, counts, expected):
+    pkg, reg = plugin_mod
+    for _ in range(counts[0]-1):
+        add_sibling(reg, 0)
+    for i, count in enumerate(counts[1:]):
+        add_model(pkg, reg, 7+i, "clip", 8, 6, [(10, 5+j*8) for j in range(count)])
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    objects = _wait(win, "loaded")["objects"]
+    assert [o["instances"] for o in objects] == counts
+    assert [o["quantity"] for o in objects] == expected
+    win.close()
+    wait_closed(cap)
+
+
+@pytest.mark.parametrize("language,zh", [
+    ("zh_CN", True), ("zh-TW", True), ("zh", True), ("zh_Hans_CN", True),
+    ("en_US", False), ("fr_FR", False), ("", False), (None, False),
+    ("missing", False), ("error", False), ("preference:zh_CN", True), ("preference:en_US", False)
+])
+def test_window_language_and_worker_messages(plugin_mod, language, zh):
+    import re
+    pkg, reg = plugin_mod
+    host = pkg.plugin.orca.host
+    if language in ("missing", None) or language.startswith("preference:"):
+        del host.app_language
+        if language and language != "missing":
+            real, value = host.tools.call, language.split(":")[1]
+            host.tools.call = lambda name, args: (dict(items=[dict(key="language", value=value)])
+                                                  if name == "preferences_get" else real(name, args))
+    else:
+        def language_code():
+            if language == "error":
+                raise RuntimeError("GUI unavailable")
+            return language
+        host.app_language = language_code
+    reg["settings"] = {"enable_support": "1"}
+    cap, win, reg = solved(plugin_mod)
+    html = win.kw["html"]
+    assert ("开始优化" if zh else "Optimize") in html and "[[" not in html
+    if not zh:
+        assert not re.search(r"[一-鿿]", html + json.dumps(win.posted, ensure_ascii=False))
+    assert ("支撑" if zh else "Supports") in _wait(win, "loaded")["warnings"][0]
+    assert ("校验后" if zh else "Validated") in [m["line"] for m in win.posted if m["type"] == "log"][-1]
+    win.kw["on_message"](dict(type="apply", recipe={}, params={}))
+    assert ("重新优化" if zh else "Optimize again") in win.posted[-1]["message"]
+    win.close()
+    wait_closed(cap)
+
+
+REQUEST = {"recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}}
+
+
+SQUARE = [[-5, -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]]
+
+
+def reopened(cap, reg, vertices=SQUARE):
+    reg["vertices"][:] = vertices  # solved() clears the host's mesh
+    win = open_window(cap, reg)
+    cap.active.session.join()
+    assert _wait(win, "loaded")
+    return win, [m["type"] for m in win.posted]
+
+
+def test_closed_result_is_restored_and_can_be_applied(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    before = _wait(win, "result")
+    win.close()
+    wait_closed(cap)
+    win, kinds = reopened(cap, reg)
+    assert kinds.index("loaded") < kinds.index("restore") < kinds.index("preview") < kinds.index("result")
+    restored = _wait(win, "restore")
+    assert (restored["recipe"], restored["params"]) == (REQUEST["recipe"], REQUEST["params"])
+    assert _wait(win, "result") == before
+    assert win.posted[-1]["text"] == "已恢复上次结果 · 12 件"
+    win.kw["on_message"](dict(type="apply", **REQUEST))
+    wait_closed(cap)
+    assert not reg["errors"] and len(reg["items"]) == 12
+    assert cap.last is None
+
+
+@pytest.mark.parametrize("change", ["moved", "plate", "settings", "row", "mesh", "discarded"])
+def test_stale_result_is_not_restored(plugin_mod, change):
+    cap, win, reg = solved(plugin_mod)
+    if change == "discarded":
+        win.kw["on_message"]({"type": "discard"})
+    win.close()
+    wait_closed(cap)
+    if change == "moved":
+        reg["matrix"][0, 3] = reg["items"][0]["offset"][0] = 101
+    elif change == "plate":
+        reg.update(plate=1, current=1)
+    elif change == "settings":
+        reg["settings"] = {"enable_support": "1"}
+    elif change == "row":
+        reg["parts"] = [{"type": "part", "filament": 2}]
+    vertices = np.array(SQUARE) * 1.1 if change == "mesh" else SQUARE
+    win, kinds = reopened(cap, reg, vertices)
+    assert "restore" not in kinds and "result" not in kinds
+    assert cap.active.session.result is None
+    win.close()
+    wait_closed(cap)
+
+
+def test_closing_during_search_keeps_the_best_layout(plugin_mod, monkeypatch):
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    from orcanest.nesting import Nester
+    from orcanest.project3mf import Placement
+    found = threading.Event()
+
+    def search(solver):
+        solver._improve([Placement(0, 20 + 20 * i, 20) for i in range(5)], "first")
+        found.set()
+        solver.cancel.wait(5)
+
+    monkeypatch.setattr(Nester, "_search", search)
+    win.kw["on_message"](dict(type="start", **REQUEST))
+    assert found.wait(3)
+    win.close()
+    wait_closed(cap)
+    win, _ = reopened(cap, reg)
+    assert _wait(win, "result")["count"] == 5
+    win.close()
+    wait_closed(cap)
+
+
+def test_limit_note_only_when_the_limit_ended_the_search(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    note = _wait(win, "result")["cap"]
+    assert "上限 12 件" in note and "可调高" in note
+    assert any(m["type"] == "log" and m["line"] == note for m in win.posted)
+    session = cap.active.session
+    session.result.solver_count = 11
+    assert session._cap_note(session.result) == ""
+    session.result.solver_count = 12
+    session.result.area_sets = 12
+    assert session._cap_note(session.result) == ""
+    # Lowered by Orca's own cap, so raising the field would not help.
+    session.result.area_sets = 50
+    session.request = (session.request[0], {"max_count": 40})
+    assert "1000" in session._cap_note(session.result) and "可调高" not in session._cap_note(session.result)
+    win.close()
+    wait_closed(cap)
+
+
+def test_unexpected_errors_keep_their_type(plugin_mod):
+    from orcanest.i18n import chinese
+    from orcanest.session import error_text
+    token = chinese.set(True)
+    try:
+        assert error_text(ValueError("请检查")) == "请检查"
+        assert error_text(KeyError("x")) == "发生意外错误 · KeyError: 'x'"
+    finally:
+        chinese.reset(token)

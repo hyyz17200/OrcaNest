@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orcanest"
+version = "0.5.0"
+description = "True-shape nesting for OrcaSlicer: fits more parts on a plate by interlocking their real outlines"
+authors = [{ name = "hyyz17200" }]
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+# Kept minimal on purpose: Orca installs Requires-Dist into the plugin env.
+# Dev/test tools live in requirements-dev.txt; CLI: python -m orcanest
+dependencies = [
+    "numpy>=1.24",
+    "shapely>=2.0",
+    "packingsolver>=0.1.1382",
+]
+
+[project.urls]
+Homepage = "https://github.com/hyyz17200/OrcaNest"
+Issues = "https://github.com/hyyz17200/OrcaNest/issues"
+
+[tool.setuptools]
+packages = ["orcanest"]
+
+[tool.setuptools.package-data]
+# CPython 3.12 python3.dll forwarder (PSF licence), see orcanest/_compat.py
+orcanest = ["_dll/python3.dll", "_dll/LICENSE-PYTHON.txt"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

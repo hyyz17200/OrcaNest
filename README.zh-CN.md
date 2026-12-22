@@ -1,0 +1,77 @@
+<img src="docs/images/icon.png" width="88" align="left" alt="">
+
+# OrcaNest
+
+**让每一盘放下更多零件。** OrcaSlicer 异形排版插件。
+
+[English](README.md)
+
+![同一零件、同一热床：OrcaSlicer 填充热床 12 件，OrcaNest 24 件](docs/images/compare.png)
+
+*69 mm 角码，250 × 250 mm 热床，间距 2 mm，搜索 40 秒。多次运行结果为 23–24 件。*
+
+## 解决什么问题
+
+OrcaSlicer 自带的排列把每个零件当作凸包处理。L 形、U 形、环形零件内侧的空位都会浪费。
+
+OrcaNest 按真实轮廓排版，让带凹陷的零件互相嵌套。零件越接近实心矩形，提升越小。
+
+## 功能
+
+- **按真实轮廓排版**，保留凹陷和孔洞，可任意角度旋转。
+- **按套混排**。设为 1 个支架配 2 个卡扣，排出的数量始终配套。
+- **给 Brim 和支撑留位置**。可以先切片一次，实测它们超出零件多远。
+- **应用前精确校验**，用原始几何复核间距和边界。
+- **直接修改当前工程**。一键应用、切片，也能一键撤销整次排版。
+
+![OrcaNest 界面：支架和卡扣按套混排](docs/images/window.zh-CN.png)
+
+## 安装
+
+需要 **OrcaSlicer nightly（2.6.0-dev）**。稳定版 2.5.x 缺少本插件使用的接口。
+
+1. 在 OrcaSlicer 中打开 **Plugins → Install plugin**，浏览 **Orca Cloud**（推荐）。
+2. 找到 **OrcaNest** 并安装。Orca 会自动下载所需的 Python 包，并请你确认权限。
+
+手动安装：从 [Releases](https://github.com/hyyz17200/OrcaNest/releases) 下载 `.whl`，选择 **Install local plugin**。
+
+## 使用
+
+1. 在盘上每种零件放一个，或按一套的用量摆放。
+2. 点击画布，按 **空格**，输入 `OrcaNest` 后回车。
+3. 核对每套用量，点「开始优化」。结果满意时可以提前停止。
+4. 点「应用到当前工程」或「应用并切片」。
+
+使用 Brim 或支撑时，先点「切片实测」再优化。
+
+## 常见情况
+
+- **应用后提示零件距离太近**：Orca 按凸包检查间距，互相嵌套的布局都会触发。真正的碰撞会在切片后报告为 G-code 路径冲突。
+- **请使用逐层打印**。逐件打印需要给喷头留空间，不适合密排。
+- 搜索有时间限制，能找到较好的布局，不保证全局最优。
+- 目前只在 Windows 上测试过。界面支持英文和简体中文。
+
+## 工作原理
+
+1. 把零件网格投影到热床，取得真实轮廓。
+2. 按预留值向外扩展，再简化轮廓交给求解器。
+3. 用 [PackingSolver](https://github.com/fontanf/packingsolver) 搜索密集布局。
+4. 用原始轮廓重新计算间距，剔除不合格的零件。
+5. 把位置和旋转写回工程，再读回核对。
+
+详细用法见[使用说明](docs/guide.zh-CN.md)。
+
+## 开发
+
+```
+python -m venv .venv
+.venv\Scripts\pip install -r requirements-dev.txt
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python -m pip wheel . --no-deps -w dist
+```
+
+`python -m orcanest 工程.3mf` 可在命令行处理已保存的 3MF。
+
+## 许可
+
+[GPLv3](LICENSE)。内附 CPython 的 `python3.dll`，使用 [PSF 许可](orcanest/_dll/LICENSE-PYTHON.txt)。依赖 PackingSolver（MIT）、Shapely（BSD）和 NumPy（BSD）。

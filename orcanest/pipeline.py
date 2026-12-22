@@ -1,0 +1,338 @@
+"""End-to-end job: 3MF -> footprint -> nest -> validate -> nested 3MF."""
+
+from __future__ import annotations
+
+from .i18n import tr
+
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+from shapely import shortest_line
+from shapely.geometry import Polygon, box
+from shapely.geometry.base import BaseGeometry
+
+from . import geometry as geo
+from . import clearance, validator
+from .nesting import LayoutFn, NestParams, Nester
+from .project3mf import Bed, Placement, Scene, _truthy, nested_path
+
+DEFAULT_BED = (256.0, 256.0)  # Bambu Lab A1, used only if the 3MF has no printer config
+
+
+@dataclass
+class Job:
+    project: Scene
+    ids: tuple[str, ...]
+    quantities: tuple[int, ...]
+    footprints: tuple[geo.Footprint, ...]
+    bed: Bed
+    obstacles: list[BaseGeometry] = field(default_factory=list)          # exact, for validation
+    solver_obstacles: list[BaseGeometry] = field(default_factory=list)   # simplified supersets
+    obstacle_clearances: tuple[float, ...] = ()
+
+    @property
+    def footprint(self):
+        return self.footprints[0]
+
+    @property
+    def fixed_start(self):
+        return len(self.bed.exclude) + int(any(o is self.bed.prime_tower for o in self.obstacles))
+
+
+@dataclass
+class JobResult:
+    job: Job
+    params: NestParams
+    placements: list[Placement]
+    report: validator.Report
+    solver_count: int
+    elapsed: float
+    history: list[tuple[float, int]]
+    log: list[str] = field(default_factory=list)
+    area_sets: int = 0
+
+    @property
+    def count(self) -> int:
+        return len(self.placements)
+
+    @property
+    def sets(self) -> int:
+        return self.count // sum(self.job.quantities)
+
+
+def list_objects(project: Scene) -> list[dict]:
+    out = []
+    for oid, o in project.objects.items():
+        out.append({"id": oid, "name": o.name, "instances": o.instance_count,
+                    "parts": sum(1 for c in o.components
+                                 if o.parts.get(c.objectid, "normal_part") == "normal_part")})
+    return out
+
+
+def project_warnings(project: Scene) -> list[str]:
+    out = []
+    if str(project.project_settings.get("print_sequence", "")).lower() == "by object":
+        out.append(tr("Printing by object needs extra toolhead clearance. Switch to by layer or increase spacing.", "工程使用“逐件打印（by object）”：喷头/龙门需要更大间隙，密排后 Orca 会报碰撞。请改为“逐层打印（by layer）”或加大间距。"))
+    settings = getattr(project, "object_settings", {}).values() or [project.project_settings]
+    if any(_truthy(s.get("enable_support")) for s in settings):
+        out.append(tr("Supports may extend past the model. Enter a reserve, or use Measure by slicing.",
+                      "支撑可能超出模型。请填写预留，或点“切片实测”自动填写。"))
+    if any(s.get("brim_type") not in (None, "no_brim", "") for s in settings):
+        out.append(tr("The brim extends past the model. Enter a reserve, or use Measure by slicing.",
+                      "Brim 会超出模型。请填写预留，或点“切片实测”自动填写。"))
+    if project.bed() is None:
+        out.append(tr("No bed config in the 3MF. Using the current printer or default bed size.", "3MF 内没有打印机热床配置，使用当前打印机或默认热床尺寸。"))
+    return out
+
+
+def resolve_bed(project: Scene, bed: Bed | None = None,
+                bed_size: tuple[float, float] | None = None) -> tuple[Bed, str]:
+    """Bed priority: explicit size override > given bed (current printer) > 3MF > default.
+
+    The prime tower position is per project, so it is taken from the 3MF
+    whenever the 3MF defines one.
+    """
+    proj = project.bed()
+    tower = proj.prime_tower if proj is not None else None
+    if bed_size:
+        return Bed(box(0, 0, *bed_size), [], tower), "manual"
+    if bed is not None:
+        return Bed(bed.shape, list(bed.exclude), tower or bed.prime_tower), "printer"
+    if proj is not None:
+        return proj, "project"
+    return Bed(box(0, 0, *DEFAULT_BED)), "default"
+
+
+class Projections:
+    """One immutable scene per window. Reuse projections for translated copies."""
+    def __init__(self, project: Scene):
+        self.project = project
+        self.cache = {}
+        self._world = {}
+
+    def local(self, oid, i):
+        transform = self.project.objects[oid].items[i].transform
+        key = (oid, transform[:2, :3].tobytes())
+        if key not in self.cache:
+            v, t = self.project.world_mesh(oid, i)
+            v[:, :2] -= transform[:2, 3]
+            self.cache[key] = geo.mesh_footprint(v, t)
+        return self.cache[key]
+
+    def world(self, oid, i):
+        key = (oid, i)
+        if key not in self._world:
+            xy = self.project.objects[oid].items[i].transform[:2, 3]
+            self._world[key] = geo.place(self.local(oid, i), 0, *xy)
+        return self._world[key]
+
+
+def bed_obstacles(bed: Bed, avoid_prime_tower: bool) -> list[BaseGeometry]:
+    obstacles = list(bed.exclude)
+    if avoid_prime_tower and bed.prime_tower is not None:
+        obstacles.append(bed.prime_tower)
+    return obstacles
+
+
+def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[float, float] | None = None,
+            bed: Bed | None = None, avoid_prime_tower: bool = True,
+            projections: Projections | None = None, clearances: dict[str, float] | None = None) -> Job:
+    recipe = {object_id: 1} if isinstance(object_id, str) else object_id
+    if not recipe or any(type(q) is not int or q < 1 for q in recipe.values()):
+        raise ValueError(tr("Use positive whole numbers for all quantities.", "请为参与排版的零件设置正整数用量"))
+    projections = projections or Projections(project)
+    extras = clearance.parse({} if clearances is None else clearances, project.objects)
+    exact = [projections.local(oid, 0) for oid in recipe]
+    # A smaller component can fit inside a larger one's holes.
+    min_area = min(g.area for g in exact)
+    footprints = tuple(geo.simplify_footprint(g, min_area, clearance=extras.get(oid, 0.0))
+                       for oid, g in zip(recipe, exact))
+    bed, _ = resolve_bed(project, bed, bed_size)
+    obstacles = bed_obstacles(bed, avoid_prime_tower)
+    obstacle_clearances = [0.0] * len(obstacles)
+    for oid, o in project.objects.items():
+        if oid in recipe:
+            continue
+        for i, item in enumerate(o.items):
+            if item.printable:
+                f = projections.world(oid, i)
+                extra = extras.get(oid, 0.0)
+                if f.distance(bed.shape) <= extra:
+                    obstacles.append(f)
+                    obstacle_clearances.append(extra)
+    # Holes in obstacles are never used (filled), and the outline is simplified
+    # conservatively so the solver stays fast; validation uses the exact shapes.
+    solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(geo.reserved(o, r), float("inf")),
+                                            max_vertices=60)
+                  for o, r in zip(obstacles, obstacle_clearances)]
+    return Job(project, tuple(recipe), tuple(recipe.values()), footprints, bed, obstacles, solver_obs,
+               tuple(obstacle_clearances))
+
+
+def run(job: Job, params: NestParams,
+        on_progress: Callable[[int, float, str], None] | None = None,
+        cancel: threading.Event | None = None,
+        on_layout: LayoutFn | None = None,
+        on_log: Callable[[str], None] | None = None) -> JobResult:
+    t0 = time.time()
+    res = Nester(tuple(fp.solver for fp in job.footprints), job.bed.shape, params,
+                 job.solver_obstacles, on_progress, cancel, on_layout, job.quantities, on_log).run()
+    if on_log:
+        on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
+    placements, report = validator.legalize(
+        tuple(fp.exact for fp in job.footprints), res.placements, job.bed.shape,
+        params.spacing, params.margin, job.obstacles, job.quantities,
+        clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances)
+    return JobResult(job, params, placements, report, len(res.placements), time.time() - t0,
+                     res.history, res.log, res.area_sets)
+
+
+def save(result: JobResult, out_path: str | None = None) -> str:
+    p = result.job.project
+    if not hasattr(p, "write_nested"):
+        raise ValueError("Only file-based jobs can be exported")
+    if len(result.job.ids) != 1:
+        raise ValueError("Multi-object export requires the live plugin")
+    return p.write_nested(result.job.ids[0], result.placements, out_path or nested_path(p.path))
+
+
+def _reserve_stroke(extra: float, colour: str = "currentColor") -> str:
+    # SVG paints half of a round stroke outside a path, including inside holes.
+    # Paint the true projection on top so the model remains legible.
+    if not extra:
+        return ""
+    return (f' stroke="{colour}" stroke-opacity=".26" stroke-width="{2 * extra}"'
+            ' stroke-linejoin="round" paint-order="stroke fill"')
+
+
+def _preview_base(bed: Polygon, obstacles, margin: float, width_px: int, fixed_start=None,
+                  extras=()) -> list[str]:
+    x0, y0, x1, y1 = bed.bounds
+    pad = 4
+    vb = f"{x0 - pad:.1f} {-y1 - pad:.1f} {x1 - x0 + 2 * pad:.1f} {y1 - y0 + 2 * pad:.1f}"
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{width_px}" '
+             f'style="max-width:100%;height:auto">',
+             # CSS variables only work in style=, not in SVG presentation attributes
+             f'<path d="{geo.to_svg_path(bed)}" style="fill:var(--bed,#2a2f36);stroke:var(--muted,#888)" '
+             f'stroke-width="0.6"/>']
+    inner = bed.buffer(-margin, join_style="mitre")
+    if margin and not inner.is_empty:
+        parts.append(f'<path d="{geo.to_svg_path(inner)}" fill="none" style="stroke:var(--muted,#888)" '
+                     f'stroke-width="0.4" stroke-dasharray="2 2"/>')
+    for idx, ob in enumerate(obstacles):
+        colour = "#89929b" if fixed_start is not None and idx >= fixed_start else "#b0704f"
+        stroke = _reserve_stroke(extras[idx], colour) if extras else ""
+        opacity = 1 if stroke else .75
+        parts.append(f'<path d="{geo.to_svg_path(ob)}" fill="{colour}" fill-opacity="{opacity}" fill-rule="evenodd"{stroke}/>')
+    return parts
+
+
+def original_preview(projections: Projections, cancel: threading.Event) -> str:
+    project = projections.project
+    bed = project.bed()
+    parts = _preview_base(bed.shape, bed.exclude, 0, 480)
+    if bed.prime_tower is not None:
+        parts.append(f'<path id="tower" d="{geo.to_svg_path(bed.prime_tower)}" fill="#b0704f"/>')
+    definitions = {}
+    for index, (oid, obj) in enumerate(project.objects.items()):
+        parts.append(f'<g data-row="{index}" fill-opacity=".85" fill-rule="evenodd">')
+        for i, item in enumerate(obj.items):
+            if cancel.is_set():
+                from .nesting import Cancelled
+                raise Cancelled()
+            if not item.printable:
+                continue
+            shape = projections.local(oid, i)
+            if id(shape) not in definitions:
+                key = len(definitions)
+                definitions[id(shape)] = key
+                parts.append(f'<defs><path id="src{key}" d="{geo.to_svg_path(shape)}"/></defs>')
+            x, y = item.transform[:2, 3]
+            parts.append(f'<use href="#src{definitions[id(shape)]}" transform="translate({x} {-y})"/>')
+        parts.append('</g>')
+    return "".join(parts) + '<g id="conflicts"/></svg>'
+
+
+def _conflict_marks(shapes, extras, bed, obstacles, spacing, margin):
+    """Highlight overlapping reserves, or the short gap if they don't touch."""
+    limit = 150
+    report = validator.check_shapes(shapes, extras, bed, spacing, margin, obstacles, preview_limit=limit + 1)
+    marks = []
+    grown = {}
+
+    def reserved(i):
+        if i not in grown:
+            grown[i] = geo.reserved(shapes[i], extras[i])
+        return grown[i]
+
+    for violation in report.violations[:limit]:
+        i = violation.items[0]
+        if violation.kind == "bed":
+            other = bed.exterior
+            overlap = reserved(i).difference(bed)
+        elif violation.kind == "obstacle":
+            other = obstacles[violation.obstacle]
+            overlap = reserved(i).intersection(other)
+        else:
+            j = violation.items[1]
+            other = shapes[j]
+            overlap = reserved(i).intersection(reserved(j))
+        if overlap.area > 1e-6:
+            path = geo.to_svg_path(overlap.simplify(0.04))
+            marks.append(f'<path d="{path}" fill-rule="evenodd" stroke-width=".55"/>')
+        else:
+            (x, y), (u, v) = shortest_line(shapes[i], other).coords
+            marks.append(f'<path d="M{x:.2f},{-y:.2f}L{u:.2f},{-v:.2f}" stroke-width="1.2"/>'
+                         f'<circle cx="{(x+u)/2:.2f}" cy="{-(y+v)/2:.2f}" r="1.25"/>')
+    return f'<g fill="#ff454f" stroke="#ff454f">{"".join(marks)}</g>', len(marks), len(report.violations) > limit
+
+
+def inspect_plate(projections: Projections, extras: dict[str, float], spacing: float,
+                  margin: float, avoid_tower: bool) -> dict:
+    project = projections.project
+    bed = project.bed()
+    shapes, radii = [], []
+    for oid, obj in project.objects.items():
+        for i, item in enumerate(obj.items):
+            if item.printable:
+                shapes.append(projections.world(oid, i))
+                radii.append(extras.get(oid, 0.0))
+    svg, count, more = _conflict_marks(shapes, radii, bed.shape, bed_obstacles(bed, avoid_tower),
+                                       spacing, margin)
+    return {"svg": svg, "count": count, "more": more}
+
+
+def _job_preview(job: Job, margin: float, width_px: int) -> list[str]:
+    return _preview_base(job.bed.shape, job.obstacles, margin, width_px, job.fixed_start, job.obstacle_clearances)
+
+
+def preview_template(job: Job, params: NestParams) -> str:
+    """Send the exact outline just once. Only transforms change during the search."""
+    fixed_start = job.fixed_start
+    parts = _job_preview(job, params.margin, 480)
+    if len(job.obstacles) > fixed_start:
+        marks, count, _ = _conflict_marks(job.obstacles[fixed_start:], job.obstacle_clearances[fixed_start:],
+                                          job.bed.shape, job.obstacles[:fixed_start], params.spacing, params.margin)
+        if count:
+            parts.append(f'<g id="fixed-conflicts">{marks}</g>')
+    parts.append('<defs>')
+    for i, fp in enumerate(job.footprints):
+        parts.append(f'<path id="part{i or ""}" d="{geo.to_svg_path(fp.exact)}" fill-rule="evenodd"'
+                     f' fill-opacity="{1 if fp.clearance else .85}"{_reserve_stroke(fp.clearance)}/>')
+    parts.append('</defs><g id="copies" fill-opacity=".85" stroke="#000" '
+                 'stroke-opacity=".35" stroke-width=".25"/></svg>')
+    return "".join(parts)
+
+
+def preview_svg(result: JobResult, width_px: int = 480) -> str:
+    parts = _job_preview(result.job, result.params.margin, width_px)
+    for pl in result.placements:
+        fp = result.job.footprints[pl.part]
+        g = geo.place(fp.exact, pl.angle, pl.x, pl.y)
+        stroke = _reserve_stroke(fp.clearance, "#2fa36b") or ' stroke="#000" stroke-opacity="0.35" stroke-width="0.25"'
+        parts.append(f'<path d="{geo.to_svg_path(g)}" style="fill:var(--accent,#2fa36b)" fill-opacity="{1 if fp.clearance else .85}" '
+                     f'fill-rule="evenodd"{stroke}/>')
+    parts.append("</svg>")
+    return "".join(parts)
