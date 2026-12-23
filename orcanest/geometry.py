@@ -4,6 +4,8 @@ conservative simplified version for the solver."""
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -16,6 +18,37 @@ from shapely.geometry.base import BaseGeometry
 # Tiny morphological closing radius (mm) that seals float pinholes between
 # projected triangles. Closing only ever grows the shape, so it is safe.
 _CLOSE_EPS = 0.005
+
+# Triangles per union. Small spatial tiles merge faster than one big union,
+# and GEOS releases the GIL, so tiles also run in parallel.
+_TILE = 4000
+_THREADS = max(1, min(4, (os.cpu_count() or 2) // 2))
+
+
+def _is_closed(t: np.ndarray, n: int) -> bool:
+    """Whether every directed edge is matched by its reverse."""
+    a, b = t.reshape(-1), np.roll(t, -1, axis=1).reshape(-1)
+    return np.array_equal(np.sort(a * n + b), np.sort(b * n + a))
+
+
+def _tiles(centres: np.ndarray, index: np.ndarray) -> list[np.ndarray]:
+    if len(index) <= _TILE:
+        return [index]
+    axis = int(np.argmax(np.ptp(centres[index], axis=0)))
+    order = index[np.argsort(centres[index, axis])]
+    half = len(order) // 2
+    return _tiles(centres, order[:half]) + _tiles(centres, order[half:])
+
+
+def _union(polys) -> BaseGeometry:
+    try:
+        return shapely.union_all(polys)
+    except GEOSException as exc:
+        if "TopologyException" not in str(exc):
+            raise
+        # Nearly coincident projected edges can break floating-point noding.
+        # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
+        return shapely.union_all(polys, grid_size=1e-6)
 
 
 def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
@@ -30,19 +63,26 @@ def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
     tri = v[t][:, :, :2]  # (M, 3, 2)
     a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
     area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
-    tri = tri[np.abs(area2) > 1e-10]  # vertical faces project to nothing
+    up, down = area2 > 1e-10, area2 < -1e-10  # vertical faces project to nothing
+    if _is_closed(t, len(v)):
+        # A vertical line through a closed surface crosses it upwards as often
+        # as downwards, so either side alone casts the whole shadow.
+        tri = tri[up if np.count_nonzero(up) <= np.count_nonzero(down) else down]
+    else:
+        tri = tri[up | down]
     if len(tri) == 0:
         raise ValueError("mesh has no XY extent")
     rings = np.concatenate([tri, tri[:, :1]], axis=1)
     polys = shapely.polygons(rings)
-    try:
-        shape = shapely.union_all(polys)
-    except GEOSException as exc:
-        if "TopologyException" not in str(exc):
-            raise
-        # Nearly coincident projected edges can break floating-point noding.
-        # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
-        shape = shapely.union_all(polys, grid_size=1e-6)
+    tiles = _tiles(tri.mean(axis=1), np.arange(len(tri)))
+    if len(tiles) == 1:
+        shape = _union(polys)
+    else:
+        with ThreadPoolExecutor(_THREADS) as pool:
+            parts = list(pool.map(lambda tile: _union(polys[tile]), tiles))
+            while len(parts) > 1:   # neighbours stay adjacent, so merge in pairs
+                parts = list(pool.map(_union, [parts[k:k + 2] for k in range(0, len(parts), 2)]))
+        shape = parts[0]
     shape = shape.buffer(_CLOSE_EPS, join_style="mitre").buffer(-_CLOSE_EPS, join_style="mitre")
     return _clean(shape.buffer(0))
 

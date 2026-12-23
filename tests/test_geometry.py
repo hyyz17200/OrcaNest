@@ -66,3 +66,39 @@ def test_place_rotates_about_origin_then_translates():
     g = geo.place(sq, 90, 10, 0)
     x0, y0, x1, y1 = g.bounds
     assert (round(x0, 9), round(y0, 9), round(x1, 9), round(y1, 9)) == (9, 0, 10, 2)
+
+
+def _bumpy_sphere(n=60):
+    """Closed mesh with folds, so several faces overlap in projection."""
+    import numpy as np
+    lat, lon = np.meshgrid(np.linspace(0, np.pi, n + 1)[1:-1], np.arange(n) * 2 * np.pi / n, indexing="ij")
+    r = 20 + 6 * np.sin(5 * lon) * np.sin(4 * lat)
+    ring = np.stack([r * np.sin(lat) * np.cos(lon), r * np.sin(lat) * np.sin(lon), r * np.cos(lat)], axis=-1)
+    v = np.vstack([ring.reshape(-1, 3), [[0, 0, 20], [0, 0, -20]]])
+    top, bottom, last, t = len(v) - 2, len(v) - 1, (n - 2) * n, []
+    for j in range(n):
+        k = (j + 1) % n
+        t += [(top, j, k), (bottom, last + k, last + j)]
+        for i in range(n - 2):
+            a, b, c, d = i * n + j, i * n + k, (i + 1) * n + j, (i + 1) * n + k
+            t += [(a, c, d), (a, d, b)]
+    return v, np.array(t)
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_tiled_footprint_matches_plain_union(closed):
+    import numpy as np
+    v, t = _bumpy_sphere()
+    assert geo._is_closed(t, len(v))
+    if not closed:
+        # A cap facing up and a separate one facing down: neither side is enough alone.
+        z = v[t][:, :, 2].mean(axis=1)
+        x = v[t][:, :, 0].mean(axis=1)
+        t = t[((z > 5) & (x > 0)) | ((z < -5) & (x < 0))]
+        assert not geo._is_closed(t, len(v))
+    tri = v[t][:, :, :2]
+    plain = geo.shapely.union_all(geo.shapely.polygons(np.concatenate([tri, tri[:, :1]], axis=1)))
+    with patch.object(geo, "_TILE", 200):
+        tiled = geo.mesh_footprint(v, t)
+    assert tiled.is_valid
+    assert tiled.symmetric_difference(plain).area < 1e-3
