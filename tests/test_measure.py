@@ -63,6 +63,16 @@ def test_label_wins_over_the_nearest_part_for_support():
     assert result["b"].support > 14 and result["a"].support < 16
 
 
+def test_late_stop_by_id_keeps_the_next_label():
+    # Bambu order: B is announced before A is closed by its ID.
+    support = ["; printing object a id:0 copy 0", "; start printing object, unique label id: 1",
+               "; stop printing object a id:0 copy 0", "; printing object b id:1 copy 0",
+               "; stop printing object, unique label id: 1", "; start printing object, unique label id: 2",
+               *line("Support", 60, 10, 24, 10), "; stop printing object b id:1 copy 0"]
+    result = reaches(read_gcode(["M83", *WALLS, *support]), ["a", "b"], [A, B])
+    assert result["a"].support == 0 and result["b"].support == pytest.approx(26.2)
+
+
 def test_copies_share_the_largest_value_and_concave_outlines_count():
     channel = Polygon([(0, 0), (30, 0), (30, 20), (20, 20), (20, 5), (10, 5), (10, 20), (0, 20)])
     lines = ["M83", *printed("c", *line("Outer wall", .2, .2, 29.8, .2), *line("Support", 15, 5, 15, 16)),

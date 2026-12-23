@@ -46,6 +46,10 @@ class Reach:
 def _comment(line: str) -> tuple[str, str]:
     """Bambu machines get "; FEATURE: Brim", others ";TYPE:Brim". Widths differ alike."""
     text = line[1:].strip()
+    # Bambu machines also close each object by ID, but only after the next one's
+    # "printing object" line. Taking that as a stop would drop the new label.
+    if text.startswith("stop printing object,"):
+        return "", ""
     for tag, kind in (("TYPE:", "feature"), ("FEATURE:", "feature"), ("WIDTH:", "width"), ("LINE_WIDTH:", "width"),
                       ("printing object ", "start"), ("stop printing object", "stop")):
         if text.startswith(tag):
