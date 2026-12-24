@@ -26,6 +26,7 @@ CREATOR = dict(printer_model="Flashforge Creator 5", wipe_tower_wall_type="cone"
                prime_tower_brim_width="5", prime_volume="40", wipe_tower_extra_spacing="120%", initial_layer_print_height="0.25",
                filament_multitool_ramming="1", filament_multitool_ramming_volume="5")
 PLAIN = dict(wipe_tower_wall_type="rectangle")
+CYCLIC = dict(toolchange_ordering="cyclic")
 WHITE = [0, 395, 395, 395, 395], [166, 0, 60, 60, 60], [166, 60, 0, 60, 60], [166, 60, 60, 0, 60], [166, 60, 60, 60, 0]
 
 
@@ -71,6 +72,14 @@ def size(shape):
     (CREATOR, 4, 6, (-5.4, -5.4, 33.4, 37.1)),
     (CREATOR, 2, 110, (-5.4, -11.9, 33.4, 22.0)),       # the foot of the cone is deeper than the tower
     ({**CREATOR, "wipe_tower_rotation_angle": "40"}, 3, 60, (-5.4, -5.4, 33.4, 26.3)),
+    ({**BAMBU, **CYCLIC}, 2, 6, (-2.7, -3.5, 30.2, 29.8)),
+    ({**H2D, **CYCLIC}, 4, 6, (-0.7, -1.0, 40.3, 40.3)),
+    ({**XL, **CYCLIC}, 2, 6, (-3.7, -3.7, 37.1, 34.1)),
+    ({**ELEGOO, **CYCLIC}, 4, 6, (-3.5, -3.5, 39.1, 39.5)),
+    ({**CREATOR, **CYCLIC}, 4, 6, (-5.4, -5.4, 33.4, 48.5)),
+    ({**MMU, **CYCLIC, "toolchange_cyclic_order": "3,2,1", "flush_volumes_matrix": flush(3)}, 3, 6, (-3.8, -3.8, 45.5, 47.7)),
+    ({**MMU, **CYCLIC, "toolchange_cyclic_order": "5,3,1", "flush_volumes_matrix": flush(5), "prime_tower_brim_width": "2"},
+     5, 6, (-2.5, -2.5, 51.1, 53.7)),
 ])
 def test_tower_covers_what_orca_prints(settings, filaments, height, printed):
     angle = float(settings.get("wipe_tower_rotation_angle", 0))
@@ -95,6 +104,7 @@ def test_tower_grows_with_what_is_known():
     assert tower.outline({**cfg, "wipe_tower_x": None}) is None
 
 
-def test_flush_volumes_that_do_not_fit_the_filaments():
-    odd = size(outline({**MMU, "flush_volumes_matrix": "0,395,166,0"}, 3))
-    assert all(odd >= size(outline({**MMU, "flush_volumes_matrix": flush(3)}, 3)))
+@pytest.mark.parametrize("filaments, order", [(2, {}), (3, {}), (2, CYCLIC), (3, CYCLIC)])
+def test_flush_volumes_that_do_not_fit_the_filaments(filaments, order):
+    odd = size(outline({**MMU, **order, "flush_volumes_matrix": "0,395,166"}, filaments))
+    assert all(odd >= size(outline({**MMU, **order, "flush_volumes_matrix": flush(filaments)}, filaments)))

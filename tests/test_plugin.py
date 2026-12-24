@@ -785,11 +785,14 @@ def test_tower_uses_print_assignments(plugin_mod, enabled, parts, settings, over
     dict(overrides={"layer_height": "0.1"}),
     dict(row={"layer_config_ranges": [{"min_z": 0, "max_z": 1, "values": {"layer_height": "0.1"}}]}),
     dict(row={"layer_height_profile": {"points": 9, "min_height": 0.1, "max_height": 0.3}}),
+    dict(grouping={"other_layers_print_sequence": [{"from": 2, "order": [2, 1, 3]}]}),
+    dict(settings={"toolchange_ordering": "cyclic"}),
     dict(vertices=[[-5, -5, 0], [5, -5, 0], [5, 5, 200], [-5, 5, 0]]),
 ])
 @pytest.mark.parametrize("tower", [True, False])
 def test_tower_has_room_for_the_plate(plugin_mod, change, tower):
-    """More filaments, thinner layers or a taller print make it larger, and a result found before is not offered again."""
+    """More filaments, a fixed order of them, thinner layers or a taller print make it larger. A result found
+    before is then not offered again."""
     reg = plugin_mod[1]
     reg["settings"] = dict(enable_prime_tower=str(int(tower)), layer_height="0.2", filament_colour="#000;#fff;#f00")
     reg["parts"] = [dict(type="part", filament=slot) for slot in (1, 2)]
@@ -805,7 +808,7 @@ def test_tower_has_room_for_the_plate(plugin_mod, change, tower):
     if tower:
         assert after.prime_tower.area > before.prime_tower.area * 1.1 and "restore" not in kinds
     else:
-        assert after == before and ("restore" in kinds) == ("settings" in change)      # the layer height does not matter
+        assert after == before and ("restore" in kinds) == (not change.keys().isdisjoint({"settings", "grouping"}))
     win.close()
     wait_closed(cap)
 

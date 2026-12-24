@@ -27,6 +27,7 @@ KEYS = (
     "enable_filament_ramming", "filament_ramming_parameters", "filament_multitool_ramming",
     "filament_multitool_ramming_volume", "filament_diameter", "filament_prime_volume", "filament_change_length",
     "filament_adhesiveness_category", "filament_minimal_purge_on_wipe_tower", "filament_is_support", "filament_soluble",
+    "toolchange_ordering", "toolchange_cyclic_order",
 )
 
 
@@ -91,6 +92,12 @@ def outline(cfg: dict, filaments=(), height: float = 0.0) -> Polygon | None:
     return translate(rotate(body, _number(cfg, "wipe_tower_rotation_angle"), origin=(0, 0)), x, y)
 
 
+def _fixed_order(cfg) -> bool:
+    """Whether every layer prints its filaments in the same order. Otherwise it starts with the last one of
+    the layer below, which saves a change."""
+    return first(cfg.get("toolchange_ordering")) == "cyclic"
+
+
 def _number(cfg, key, default=0.0) -> float:
     return numbers(cfg.get(key, default), default)[0]
 
@@ -123,8 +130,8 @@ def _rows_per_filament(cfg, slots, layer, line, _):
 
     def depth(width):
         rows = [ceil(volume / _flow(line, layer) / (width - 2 * line)) for volume in volumes]
-        # A layer starts with the filament of the layer below. Materials that do not stick together lie apart.
-        total = (sum(rows) - (min(rows) if materials == 1 else 0)) * row
+        # Materials that do not stick together lie apart.
+        total = (sum(rows) - (min(rows) if materials == 1 and not _fixed_order(cfg) else 0)) * row
         return line + total + ceil(pushed / _flow(wide, layer) / (width - wide - line)) * (wide + row - line)
     return depth
 
@@ -134,7 +141,7 @@ def _rows_per_change(cfg, slots, layer, line, planned):
     spacing, flow = (_number(cfg, "wipe_tower_extra_" + key, 100) / 100 for key in ("spacing", "flow"))
     single = truthy(cfg.get("single_extruder_multi_material"))
     least = max(_each(cfg, "filament_minimal_purge_on_wipe_tower", slots, 15))
-    volumes = [max(_number(cfg, "prime_volume", 45), least)] * (len(slots) - 1)
+    volumes = [max(_number(cfg, "prime_volume", 45), least)] * (len(slots) - 1 + _fixed_order(cfg))
     if single and truthy(cfg.get("purge_in_prime_tower")):
         volumes = [max(volume, least) for volume in _flushed(cfg, slots)]
     pushed, wide, step = 0, 2 * line, 1
@@ -162,9 +169,13 @@ def _flushed(cfg, slots) -> list[float]:
     count = len(numbers(cfg.get("filament_diameter")))
     matrix = np.array(numbers(cfg.get("flush_volumes_matrix")))
     if len(matrix) % (count * count) or max(slots) > count:
-        return [matrix.max() * _number(cfg, "flush_multiplier", 1)] * (len(slots) - 1)
+        return [matrix.max() * _number(cfg, "flush_multiplier", 1)] * (len(slots) - 1 + _fixed_order(cfg))
     # One table per nozzle: from the filament of the row to the filament of the column.
     matrix = matrix.reshape(-1, count, count).max(axis=0) * _number(cfg, "flush_multiplier", 1)
+    if _fixed_order(cfg):
+        listed = numbers(cfg.get("toolchange_cyclic_order"))
+        order = [n - 1 for n in sorted(slots, key=lambda n: listed.index(n) if n in listed else len(listed) + n)]
+        return sorted(matrix[[order[-1], *order[:-1]], order], reverse=True)
     worst = []
     for start in slots:
         # Orca looks for the order that wastes least. Going to the cheapest next filament is no better than that.

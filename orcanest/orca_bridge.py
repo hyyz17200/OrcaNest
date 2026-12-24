@@ -99,6 +99,7 @@ class Plate:
     # How the filaments are shared out between nozzles. A layout depends on it only through the bed.
     grouping: str = field(default="", compare=False)
     nozzles: tuple[int, ...] = field(default=(), compare=False)     # of every slot, counted from 1
+    order: tuple[int, ...] = field(default=(), compare=False)       # of the filaments in a layer, if the user fixed it
 
     @property
     def label(self):
@@ -120,9 +121,11 @@ def current_plate(host):
     tower = active.get("wipe_tower")
     changes = tuple(item["filament"] for item in active.get("layer_gcode", [])
                     if item["type"] == "change_filament" and item.get("filament"))
+    fixed = active.get("other_layers_print_sequence") or [{}]       # the first layer has a setting of its own
     return Plate(active["index"], active["name"], (x - x0, y - y0),
                  tuple(tower) if tower else None, active["print_sequence"], changes,
-                 active.get("filament_map_mode") or "", tuple(active.get("filament_map") or ()))
+                 active.get("filament_map_mode") or "", tuple(active.get("filament_map") or ()),
+                 tuple(fixed[0].get("order", ())))
 
 
 def _slot(value):
@@ -209,6 +212,8 @@ class LiveProject(Scene):
         self.project_settings = {key: value for key in tower.KEYS if (value := bundle.full_config_value(key)) is not None}
         self.project_settings.update(self.stamp[1], print_sequence=plate.sequence,
                                      filament_map_mode=plate.grouping, filament_map=plate.nozzles)
+        if plate.order:
+            self.project_settings.update(toolchange_ordering="cyclic", toolchange_cyclic_order=plate.order)
         if plate.tower is not None:
             self.project_settings["wipe_tower_x"], self.project_settings["wipe_tower_y"] = plate.tower
         else:
