@@ -16,6 +16,7 @@ import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
+from functools import cached_property
 
 import numpy as np
 from shapely.geometry import Polygon
@@ -23,9 +24,13 @@ from shapely.geometry import Polygon
 NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
 REL_3DMODEL = "http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"
+ROOT_MODEL = "3D/3dmodel.model"
 MODEL_SETTINGS = "Metadata/model_settings.config"
 PROJECT_SETTINGS = "Metadata/project_settings.config"
 SLICE_INFO = "Metadata/slice_info.config"
+
+# Percentages left of a print after cooling, across and up. Orca enlarges prints accordingly.
+SHRINKAGE = ("filament_shrink", "filament_shrinkage_compensation_z")
 
 # Slice results that become stale once the layout changes.
 _STALE_RE = re.compile(r"^Metadata/plate_\d+\.(gcode|gcode\.md5|json)$", re.IGNORECASE)
@@ -132,9 +137,15 @@ class Scene:
     """Geometry shared by a live Orca snapshot and a file-backed project."""
     objects: dict[str, ObjectInfo]
     project_settings: dict
+    filaments: set[int] = frozenset()   # slots that print on this plate, if known
 
     def _mesh(self, path, objectid):
         raise NotImplementedError
+
+    @cached_property
+    def shrinkage(self) -> tuple[float, float]:
+        """The percentages in force on this plate, across and up."""
+        return shrinkage(self.project_settings, self.filaments)
 
     def bed(self) -> Bed | None:
         return bed_from_config(self.project_settings)
@@ -180,8 +191,8 @@ class Project3MF(Scene):
                     p = _norm(rel.get("Target", ""))
                     if p in self._data:
                         return p
-        if "3D/3dmodel.model" in self._data:
-            return "3D/3dmodel.model"
+        if ROOT_MODEL in self._data:
+            return ROOT_MODEL
         raise ValueError("no 3D model found in 3MF")
 
     def _parse_root(self):
@@ -449,6 +460,35 @@ def _first(v):
 
 def _truthy(v) -> bool:
     return str(_first(v) if v is not None else "").strip().lower() in ("1", "true")
+
+
+def shrinkage(cfg: dict, filaments=()) -> tuple[float, float]:
+    """``SHRINKAGE`` for a plate printed with these filament slots."""
+    columns = []
+    for key in SHRINKAGE:
+        values = cfg.get(key) or "100%"
+        values = values if isinstance(values, list) else values.split(",")
+        columns.append([float(v.strip(" %")) for v in values])
+
+    def slot(n):
+        return tuple(column[n - 1] if n <= len(column) else column[0] for column in columns)
+
+    found = {slot(n + 1) for n in range(max(map(len, columns)))}
+    if len(found) > 1 and filaments:
+        found = {slot(n) for n in filaments}
+        if len(found) > 1:
+            return 100.0, 100.0     # Orca makes up for nothing when filaments disagree
+    return min(found)               # not knowing the filaments, expect the largest print
+
+
+def has_support(cfg: dict) -> bool:
+    """Whether Orca prints support or a raft with these settings."""
+    def layers(key):
+        try:
+            return float(_first(cfg.get(key)))
+        except (TypeError, ValueError):
+            return 0
+    return _truthy(cfg.get("enable_support")) or layers("enforce_support_layers") > 0 or layers("raft_layers") > 0
 
 
 def _prime_tower(cfg: dict) -> Polygon | None:

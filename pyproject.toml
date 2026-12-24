@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orcanest"
-version = "0.5.2"
+version = "0.6.0"
 description = "True-shape nesting for OrcaSlicer: fits more parts on a plate by interlocking their real outlines"
 authors = [{ name = "hyyz17200" }]
 license = "GPL-3.0-only"

@@ -3,15 +3,17 @@ from __future__ import annotations
 
 from .i18n import tr
 
+import hashlib
 import math
-import os
 import time
 import traceback
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
-from .project3mf import BuildItem, Component, ObjectInfo, Scene, _truthy
+from .geometry import rotation_z
+from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, _truthy, has_support
 
 _FEATURES = ("outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
              "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id")
@@ -20,9 +22,11 @@ _KEYS = (
     "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
     "wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width",
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
-    "raft_layers", "support_filament", "support_interface_filament", "brim_filament_id",
-    "filament_colour", *_FEATURES,
+    "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
+    "filament_colour", "timelapse_type", *SHRINKAGE, *_FEATURES,
 )
+
+
 def _changed():
     return tr("The project or printer settings changed. Close and reopen OrcaNest.", "当前工程或打印配置已变化，请关闭后重新启动 OrcaNest。")
 
@@ -32,8 +36,17 @@ class StillRunning(RuntimeError):
 
 
 def command(host, name, *, wait=60, **args):
-    reply = host.tools.call(name, args)
     deadline = time.monotonic() + wait
+    while True:
+        try:
+            reply = host.tools.call(name, args)
+            break
+        except Exception as exc:
+            # Orca turns a call down if its window stays busy for ten seconds, as with a dense
+            # plate, and says when nothing was done yet.
+            if "safe to retry" not in str(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.2)
     while reply.get("status") in ("running", "blocked_by_dialog"):
         if time.monotonic() >= deadline or reply["status"] == "blocked_by_dialog":
             raise StillRunning(tr(f"{name} is waiting for Orca job {reply['job']}. Check Orca before retrying.", f"{name} 仍在等待 Orca，任务 {reply['job']}。请检查 Orca，不要重复提交。"))
@@ -116,7 +129,7 @@ def assigned_filaments(row, settings, overrides, part_overrides):
         used.update(_slot(layer["values"].get(k)) for k in ("extruder", *_FEATURES))
     config = {**settings, **overrides}
     keys = list(_FEATURES)
-    if _truthy(config.get("enable_support")) or _slot(config.get("raft_layers")) > 0:
+    if has_support(config):
         keys.extend(("support_filament", "support_interface_filament"))
     for key in keys:
         used.add(_slot(overrides.get(key)) or _slot(settings.get(key)))
@@ -142,6 +155,30 @@ def signature(host):
     return model.id(), config, objects, model.current_plate_index()
 
 
+def _preset_values(host):
+    """Every setting of the presets in use, unsaved edits included."""
+    bundle = host.preset_bundle()
+    presets = [bundle.current_process_preset(), bundle.current_printer_preset(), *bundle.current_filament_presets()]
+    return [{key: preset.config_value(key) for key in preset.config_keys()} for preset in presets if preset]
+
+
+def _fingerprint(obj, row, presets) -> str | None:
+    """Stands for everything that shapes an object's support, apart from its pose.
+
+    None if part of it is hidden from plugins: painted support, or a layer height profile.
+    """
+    volumes = obj.volumes()
+    if obj.is_fdm_support_painted() or obj.has_custom_layering() or any("PAINT" in str(v.type()).upper() for v in volumes):
+        return None
+    digest = hashlib.sha256(repr([presets, row["ranges"], {k: obj.config_value(k) for k in obj.config_keys()}]).encode())
+    for volume in volumes:
+        mesh = volume.mesh()
+        digest.update(repr([str(volume.type()), {k: volume.config_value(k) for k in volume.config_keys()}]).encode())
+        for array in (volume.matrix(), mesh.vertices(), mesh.triangles()):
+            digest.update(np.ascontiguousarray(array))
+    return digest.hexdigest()
+
+
 class LiveProject(Scene):
     def __init__(self, host, rows, plate: Plate):
         self.stamp = signature(host)
@@ -160,8 +197,10 @@ class LiveProject(Scene):
         self.meshes = {}
         self.targets = set()
         self.rotations = {}
+        self.supported = {}   # objects printed with support or raft: their fingerprints
         self.rows = rows
         self.filaments = set(plate.changes)
+        presets = None
         for index, obj in enumerate(host.model().objects()):
             oid = str(obj.id())
             row = rows.get(oid)
@@ -197,6 +236,9 @@ class LiveProject(Scene):
             if not info.components:
                 continue
             self.objects[oid] = info
+            if has_support(self.object_settings.get(oid, {})):
+                presets = presets or _preset_values(host)
+                self.supported[oid] = _fingerprint(obj, row, presets)
             first = instances[local[0]]
             # Orca clones the last global instance when growing the count.
             if all(item.printable for item in info.items) and all(
@@ -213,19 +255,42 @@ class LiveProject(Scene):
             self.filaments = {slot for slot in self.filaments if 1 <= slot <= maximum}
         bed = self.bed()
         self.avoid_prime_tower = len(self.filaments) > 1 and bed is not None and bed.prime_tower is not None
+        self._unshared = object()
 
     def same_as(self, other) -> bool:
         """Whether a layout computed for one reading of the project still fits the other."""
-        return (self.stamp, self.plate) == (other.stamp, other.plate) and self.same_models(other)
-
-    def same_models(self, other) -> bool:
-        """Whether the plate holds the same objects in the same places. Settings may differ."""
         # The signature holds mesh IDs and sizes only. The user may have edited
         # a mesh in place since, so compare the vertices too.
-        return ((self.stamp[0], self.plate.index, self.rows) == (other.stamp[0], other.plate.index, other.rows)
+        return ((self.stamp, self.plate, self.rows, self.supported) == (other.stamp, other.plate, other.rows, other.supported)
+                and None not in self.supported.values()
                 and self.meshes.keys() == other.meshes.keys()
                 and all(np.array_equal(a, b) for key in self.meshes
                         for a, b in zip(self.meshes[key], other.meshes[key])))
+
+    @cached_property
+    def instances(self) -> dict[str, list[np.ndarray]]:
+        """World matrices of every object in the project, in Orca's order."""
+        return {str(oid): [np.frombuffer(matrix).reshape(4, 4) for _, _, matrix in instances]
+                for oid, _, _, instances, _ in self.stamp[2]}
+
+    @property
+    def tower_layers(self) -> bool:
+        """With a prime tower, Orca prints support in the same layers as the object."""
+        settings = self.project_settings
+        return _truthy(settings.get("enable_prime_tower")) and (
+            len(self.filaments) > 1 and self.plate.sequence != "by object"
+            or _truthy(settings.get("enable_wrapping_detection")) or _truthy(settings.get("timelapse_type")))
+
+    def outline_key(self, pose) -> tuple:
+        """Two poses with the same key have the same support, in this window or in a later one."""
+        matrix = rotation_z(pose.angle) @ self.objects[pose.oid].items[pose.item].transform
+        first = self.instances[pose.oid][0][:3, :3]
+        turn = matrix[:3, :3] @ np.linalg.inv(first)
+        # Tree support takes its grid from the object's first instance. Quarter turns leave it unchanged.
+        grid = [] if np.allclose(turn, np.round(turn), rtol=0, atol=1e-4) else first.ravel()
+        numbers = np.round(np.concatenate([matrix[:3, :3].ravel(), matrix[2:3, 3], grid]), 4) + 0.0
+        return (self.supported[pose.oid] or (self._unshared, pose.oid), self.tower_layers, self.shrinkage,
+                tuple(numbers.tolist()))
 
     def _mesh(self, path, objectid):
         return self.meshes[objectid]
@@ -443,31 +508,3 @@ def slice_plate(host, plate: Plate) -> dict:
     warnings = [n for n in reply.get("notifications", [])
                 if n["text"] not in ignored and not n["text"].startswith("OrcaNest")]
     return {**result, "warnings": len(warnings)}
-
-
-def has_scripts(host) -> bool:
-    """Exporting G-code runs the user's post-processing scripts. Call on the UI thread."""
-    return bool(str(host.preset_bundle().full_config_value("post_process") or "").strip(' ";[]'))
-
-
-def measure_plate(host, rows, plate: Plate, projections) -> dict:
-    """Slice the plate as it stands and measure its brim and support."""
-    from .measure import measure
-    wait_for_main_window(host)
-    if current_plate(host) != plate or inventory(host) != rows:
-        raise RuntimeError(_changed())
-    tab = command(host, "app_state")["tab"]
-    path = os.path.join(host.plugin.storage(), "orcanest-measure.gcode")
-    try:
-        slice_plate(host, plate)
-        command(host, "project_export", wait=600, format="gcode", path=path, plates=plate.index, overwrite=True)
-        # The main window stays usable while slicing.
-        if inventory(host) != rows:
-            raise RuntimeError(_changed())
-        return measure(path, projections)
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        show_tab(host, tab)

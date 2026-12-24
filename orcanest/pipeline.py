@@ -15,8 +15,9 @@ from shapely.geometry.base import BaseGeometry
 
 from . import geometry as geo
 from . import clearance, validator
-from .nesting import LayoutFn, NestParams, Nester
-from .project3mf import Bed, Placement, Scene, _truthy, nested_path
+from .nesting import Choice, LayoutFn, NestParams, Nester
+from .project3mf import Bed, Placement, Scene, has_support, nested_path
+from .supports import Outline, Pose
 
 DEFAULT_BED = (256.0, 256.0)  # Bambu Lab A1, used only if the 3MF has no printer config
 
@@ -31,6 +32,7 @@ class Job:
     obstacles: list[BaseGeometry] = field(default_factory=list)          # exact, for validation
     solver_obstacles: list[BaseGeometry] = field(default_factory=list)   # simplified supersets
     obstacle_clearances: tuple[float, ...] = ()
+    fixed_models: dict[int, BaseGeometry] = field(default_factory=dict)  # obstacles that include support
 
     @property
     def footprint(self):
@@ -75,13 +77,13 @@ def project_warnings(project: Scene) -> list[str]:
     out = []
     if str(project.project_settings.get("print_sequence", "")).lower() == "by object":
         out.append(tr("Printing by object needs extra toolhead clearance. Switch to by layer or increase spacing.", "工程使用“逐件打印（by object）”：喷头/龙门需要更大间隙，密排后 Orca 会报碰撞。请改为“逐层打印（by layer）”或加大间距。"))
-    settings = getattr(project, "object_settings", {}).values() or [project.project_settings]
-    if any(_truthy(s.get("enable_support")) for s in settings):
-        out.append(tr("Supports may extend past the model. Enter a reserve, or use Measure by slicing.",
-                      "支撑可能超出模型。请填写预留，或点“切片实测”自动填写。"))
-    if any(s.get("brim_type") not in (None, "no_brim", "") for s in settings):
-        out.append(tr("The brim extends past the model. Enter a reserve, or use Measure by slicing.",
-                      "Brim 会超出模型。请填写预留，或点“切片实测”自动填写。"))
+    live = getattr(project, "object_settings", {}).values()
+    if not live and has_support(project.project_settings):
+        out.append(tr("The command line version does not see supports. Increase spacing, or use the plugin.",
+                      "命令行版不识别支撑。请加大间距，或改用插件。"))
+    if any(s.get("brim_type") not in (None, "no_brim", "") for s in live or [project.project_settings]):
+        out.append(tr("No room is kept for brims. Orca joins or trims brims that meet. Add a reserve to keep them apart.",
+                      "排版不为 Brim 留位置，相遇的 Brim 由 Orca 合并或裁剪。需要各自独立时请填写额外预留。"))
     if project.bed() is None:
         out.append(tr("No bed config in the 3MF. Using the current printer or default bed size.", "3MF 内没有打印机热床配置，使用当前打印机或默认热床尺寸。"))
     return out
@@ -109,6 +111,8 @@ class Projections:
     """One immutable scene per window. Reuse projections for translated copies."""
     def __init__(self, project: Scene):
         self.project = project
+        # Orca enlarges every instance about its origin to make up for shrinkage.
+        self.scale = 100 / project.shrinkage[0]
         self.cache = {}
         self._world = {}
 
@@ -117,7 +121,7 @@ class Projections:
         key = (oid, transform[:2, :3].tobytes())
         if key not in self.cache:
             v, t = self.project.world_mesh(oid, i)
-            v[:, :2] -= transform[:2, 3]
+            v[:, :2] = (v[:, :2] - transform[:2, 3]) * self.scale
             self.cache[key] = geo.mesh_footprint(v, t)
         return self.cache[key]
 
@@ -138,28 +142,48 @@ def bed_obstacles(bed: Bed, avoid_prime_tower: bool) -> list[BaseGeometry]:
 
 def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[float, float] | None = None,
             bed: Bed | None = None, avoid_prime_tower: bool = True,
-            projections: Projections | None = None, clearances: dict[str, float] | None = None) -> Job:
+            projections: Projections | None = None, clearances: dict[str, float] | None = None,
+            angles: dict[str, tuple[int, ...]] | None = None, outlines: dict[Pose, Outline] | None = None) -> Job:
+    """``angles`` restricts an object's rotations. ``outlines`` holds its support for each of them,
+    and for every fixed instance."""
     recipe = {object_id: 1} if isinstance(object_id, str) else object_id
     if not recipe or any(type(q) is not int or q < 1 for q in recipe.values()):
         raise ValueError(tr("Use positive whole numbers for all quantities.", "请为参与排版的零件设置正整数用量"))
     projections = projections or Projections(project)
     extras = clearance.parse({} if clearances is None else clearances, project.objects)
+    angles, outlines = angles or {}, outlines or {}
     exact = [projections.local(oid, 0) for oid in recipe]
     # A smaller component can fit inside a larger one's holes.
     min_area = min(g.area for g in exact)
-    footprints = tuple(geo.simplify_footprint(g, min_area, clearance=extras.get(oid, 0.0))
-                       for oid, g in zip(recipe, exact))
+    footprints = []
+    for oid, g in zip(recipe, exact):
+        own, turned = angles.get(oid, ()), {}
+        if any(Pose(oid, 0, a) in outlines for a in own):
+            turned = {a: geo.place(outlines[Pose(oid, 0, a)].shape, -a, 0, 0) for a in own
+                      if not outlines[Pose(oid, 0, a)].clipped}
+            own = tuple(turned)
+            if not own:
+                raise ValueError(tr(f"{project.objects[oid].name} does not fit on the bed with its support.",
+                                    f"「{project.objects[oid].name}」连同支撑放不进热床"))
+        footprints.append(geo.simplify_footprint(g, min_area, clearance=extras.get(oid, 0.0),
+                                                 angles=own, outlines=turned))
+        footprints[-1].narrower = geo.narrower(footprints[-1], min_area) if turned else ()
     bed, _ = resolve_bed(project, bed, bed_size)
     obstacles = bed_obstacles(bed, avoid_prime_tower)
     obstacle_clearances = [0.0] * len(obstacles)
+    fixed_models = {}
     for oid, o in project.objects.items():
         if oid in recipe:
             continue
         for i, item in enumerate(o.items):
             if item.printable:
-                f = projections.world(oid, i)
+                f = model = projections.world(oid, i)
+                if outline := outlines.get(Pose(oid, i)):
+                    f = geo.place(outline.shape, 0, *item.transform[:2, 3])
                 extra = extras.get(oid, 0.0)
                 if f.distance(bed.shape) <= extra:
+                    if f is not model:
+                        fixed_models[len(obstacles)] = model
                     obstacles.append(f)
                     obstacle_clearances.append(extra)
     # Holes in obstacles are never used (filled), and the outline is simplified
@@ -167,8 +191,16 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
     solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(geo.reserved(o, r), float("inf")),
                                             max_vertices=60)
                   for o, r in zip(obstacles, obstacle_clearances)]
-    return Job(project, tuple(recipe), tuple(recipe.values()), footprints, bed, obstacles, solver_obs,
-               tuple(obstacle_clearances))
+    return Job(project, tuple(recipe), tuple(recipe.values()), tuple(footprints), bed, obstacles, solver_obs,
+               tuple(obstacle_clearances), fixed_models)
+
+
+def _choices(footprints) -> list[Choice]:
+    """What the solver may work with: all rotations, or fewer of them where that saves space."""
+    steps = max(len(fp.narrower) for fp in footprints)
+    picks = [footprints] + [[fp.narrower[min(k, len(fp.narrower) - 1)] if fp.narrower else fp for fp in footprints]
+                            for k in range(steps)]
+    return [Choice(tuple(fp.solver for fp in pick), tuple(fp.angles for fp in pick)) for pick in picks]
 
 
 def run(job: Job, params: NestParams,
@@ -177,12 +209,12 @@ def run(job: Job, params: NestParams,
         on_layout: LayoutFn | None = None,
         on_log: Callable[[str], None] | None = None) -> JobResult:
     t0 = time.time()
-    res = Nester(tuple(fp.solver for fp in job.footprints), job.bed.shape, params,
+    res = Nester(_choices(job.footprints), job.bed.shape, params,
                  job.solver_obstacles, on_progress, cancel, on_layout, job.quantities, on_log).run()
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
     placements, report = validator.legalize(
-        tuple(fp.exact for fp in job.footprints), res.placements, job.bed.shape,
+        job.footprints, res.placements, job.bed.shape,
         params.spacing, params.margin, job.obstacles, job.quantities,
         clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances)
     return JobResult(job, params, placements, report, len(res.placements), time.time() - t0,
@@ -198,6 +230,9 @@ def save(result: JobResult, out_path: str | None = None) -> str:
     return p.write_nested(result.job.ids[0], result.placements, out_path or nested_path(p.path))
 
 
+_SUPPORT = .42   # opacity of support around a solid model
+
+
 def _reserve_stroke(extra: float, colour: str = "currentColor") -> str:
     # SVG paints half of a round stroke outside a path, including inside holes.
     # Paint the true projection on top so the model remains legible.
@@ -208,7 +243,7 @@ def _reserve_stroke(extra: float, colour: str = "currentColor") -> str:
 
 
 def _preview_base(bed: Polygon, obstacles, margin: float, width_px: int, fixed_start=None,
-                  extras=()) -> list[str]:
+                  extras=(), models=None) -> list[str]:
     x0, y0, x1, y1 = bed.bounds
     pad = 4
     vb = f"{x0 - pad:.1f} {-y1 - pad:.1f} {x1 - x0 + 2 * pad:.1f} {y1 - y0 + 2 * pad:.1f}"
@@ -225,6 +260,9 @@ def _preview_base(bed: Polygon, obstacles, margin: float, width_px: int, fixed_s
         colour = "#89929b" if fixed_start is not None and idx >= fixed_start else "#b0704f"
         stroke = _reserve_stroke(extras[idx], colour) if extras else ""
         opacity = 1 if stroke else .75
+        if models and idx in models:
+            parts.append(f'<path d="{geo.to_svg_path(ob)}" fill="{colour}" fill-opacity="{_SUPPORT}" fill-rule="evenodd"{stroke}/>')
+            ob, stroke = models[idx], ""
         parts.append(f'<path d="{geo.to_svg_path(ob)}" fill="{colour}" fill-opacity="{opacity}" fill-rule="evenodd"{stroke}/>')
     return parts
 
@@ -305,7 +343,8 @@ def inspect_plate(projections: Projections, extras: dict[str, float], spacing: f
 
 
 def _job_preview(job: Job, margin: float, width_px: int) -> list[str]:
-    return _preview_base(job.bed.shape, job.obstacles, margin, width_px, job.fixed_start, job.obstacle_clearances)
+    return _preview_base(job.bed.shape, job.obstacles, margin, width_px, job.fixed_start, job.obstacle_clearances,
+                         job.fixed_models)
 
 
 def preview_template(job: Job, params: NestParams) -> str:
@@ -319,8 +358,15 @@ def preview_template(job: Job, params: NestParams) -> str:
             parts.append(f'<g id="fixed-conflicts">{marks}</g>')
     parts.append('<defs>')
     for i, fp in enumerate(job.footprints):
-        parts.append(f'<path id="part{i or ""}" d="{geo.to_svg_path(fp.exact)}" fill-rule="evenodd"'
-                     f' fill-opacity="{1 if fp.clearance else .85}"{_reserve_stroke(fp.clearance)}/>')
+        reserve = _reserve_stroke(fp.clearance)
+        if not fp.outlines:
+            parts.append(f'<path id="part{i or ""}" d="{geo.to_svg_path(fp.exact)}" fill-rule="evenodd"'
+                         f' fill-opacity="{1 if fp.clearance else .85}"{reserve}/>')
+            continue
+        parts.append(f'<path id="model{i}" d="{geo.to_svg_path(fp.exact)}" fill-rule="evenodd" fill-opacity=".9"/>')
+        for angle, outline in fp.outlines.items():
+            parts.append(f'<g id="part{i or ""}a{angle}"><path d="{geo.to_svg_path(outline)}" fill-rule="evenodd"'
+                         f' fill-opacity="{_SUPPORT}"{reserve}/><use href="#model{i}"/></g>')
     parts.append('</defs><g id="copies" fill-opacity=".85" stroke="#000" '
                  'stroke-opacity=".35" stroke-width=".25"/></svg>')
     return "".join(parts)

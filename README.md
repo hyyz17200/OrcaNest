@@ -20,11 +20,11 @@ OrcaNest uses the real outline, so concave parts interlock. The closer a part is
 
 - **Nests real outlines**, including concave edges and holes, at any rotation.
 - **Fills the plate with complete kits.** Ask for 1 bracket + 2 clips and you get matching quantities.
-- **Makes room for brim and supports.** It can slice the plate once and measure how far they really reach.
+- **Keeps clear of real supports.** It slices in the background to get their shape, so a branch on one side only takes space on that side.
 - **Checks the result** against the original geometry before anything is applied.
 - **Works in your open project.** Apply, slice, or undo the whole layout with one click.
 
-![The OrcaNest window with a nested kit of brackets and clips](docs/images/window.png)
+![The OrcaNest window with a nested kit of brackets and clips. Supports are translucent](docs/images/window.png)
 
 ## Install
 
@@ -32,6 +32,7 @@ You need an **OrcaSlicer nightly build (2.6.0-dev)**. Stable 2.5.x lacks the plu
 
 1. In OrcaSlicer, open **Plugins → Install plugin** and browse **Orca Cloud** (recommended).
 2. Find **OrcaNest** and install it. Orca downloads the Python packages it needs and asks you to allow them.
+3. When the plugin first loads, allow it to run `orca-slicer`. It slices in the background to find the supports. Choosing No disables the plugin.
 
 To install by hand, download the `.whl` from [Releases](https://github.com/hyyz17200/OrcaNest/releases) and choose **Install local plugin**.
 
@@ -42,18 +43,20 @@ To install by hand, download the `.whl` from [Releases](https://github.com/hyyz1
 3. Check the quantity per set and click **Optimize**. Stop whenever the result is good enough.
 4. Click **Apply to project** or **Apply and slice**.
 
-If you print with brim or supports, click **Measure by slicing** before you optimize.
+With supports, **Optimize** first pauses Orca for a few seconds to export a copy of the project, then slices it in the background. That usually takes less than a minute. The outlines are kept until you quit Orca, so changing quantities or spacing does not slice again.
 
 ## Good to know
 
 - **"Too close to others" after applying:** Orca checks spacing with convex hulls, so it says this about any interlocked layout. A real collision is reported after slicing as a G-code path conflict.
+- **Parts with supports turn in 90° steps**, because supports change with the rotation. To place a long part diagonally, turn it by 45° in Orca before you open OrcaNest.
+- **No extra room is kept for ordinary brims.** Orca joins or trims brims that meet. To keep them apart, click **Estimate from brim** or enter a reserve.
 - **Print by layer.** By-object printing needs clearance for the toolhead, which dense nesting removes.
 - The search is time-limited. It finds good layouts, not provably optimal ones.
 - Tested on Windows only. The window is in English or Simplified Chinese.
 
 ## How it works
 
-1. Project each part's mesh onto the bed and take its true outline.
+1. Project each part's mesh onto the bed and take its true outline. For parts with supports, slice a copy of the project in the background and add the supports to the outline.
 2. Expand it by the reserve you set, then simplify it for the solver.
 3. Search for dense layouts with [PackingSolver](https://github.com/fontanf/packingsolver).
 4. Measure the gaps again on the original outlines and drop any part that fails.

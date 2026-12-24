@@ -118,3 +118,71 @@ def test_multiple_kit_types_keep_exact_ratio():
     result = Nester(parts, bed, params, quantities=(1, 2, 4)).run()
     assert [sum(p.part == i for p in result.placements) for i in range(3)] == [4, 8, 16]
     assert validator.check(parts, result.placements, bed, 2, 3).ok
+
+
+def test_every_part_keeps_its_own_rotations():
+    from orcanest.nesting import Choice, Nester
+    bar, hook = box(-20, -4, 20, 4), Polygon([(0, 0), (30, 0), (30, 8), (8, 8), (8, 30), (0, 30)])
+    bed = box(0, 0, 150, 150)
+    params = NestParams(max_count=3, rotation_step=45, time_limit=3)
+    solver = Nester([Choice((bar, hook), ((), (0, 180)))], bed, params, quantities=(1, 1))
+    assert [way.name for way in solver.ways] == ["45deg · 0/180"]
+    result = solver.run()
+    assert validator.check((bar, hook), result.placements, bed, 2, 3).ok
+    assert {round(p.angle, 6) for p in result.placements if p.part} <= {0, 180}
+    assert {round(p.angle % 45, 6) for p in result.placements if not p.part} == {0}
+    # With nothing left to vary, the time is not split between equal searches.
+    solver = Nester([Choice((hook,), ((90, 270),))], bed, NestParams(max_count=9, time_limit=3))
+    assert [way.name for way in solver.ways] == ["90/270"]
+    assert {round(p.angle, 6) for p in solver.run().placements} <= {90, 270}
+
+
+def test_layout_is_checked_with_the_outline_of_the_chosen_rotation():
+    part = box(-5, -5, 5, 5)
+    # Support to the right at 0 degrees, and also below at 90 degrees, in the frame of the part.
+    outlines = {0: part.union(box(5, -1, 12, 1)), 90: part.union(box(5, -1, 12, 1)).union(box(-1, -9, 1, -5))}
+    fp = geo.simplify_footprint(part, 1, clearance=1, angles=(0, 90), outlines=outlines)
+    assert all(fp.solver.buffer(.01).contains(geo.reserved(o, 1)) for o in outlines.values())
+    assert fp.at(0.0) is outlines[0] and fp.at(89.99999999) is outlines[90] and fp.at(359.9999999) is outlines[0]
+    assert geo.simplify_footprint(part, 1).at(37) is part
+    bed = box(0, 0, 100, 100)
+    # The second part's extra support points to the right once it is turned by 90 degrees.
+    for x, gap in ((40, 10), (31, 1)):
+        layout = [Placement(90, 20, 20), Placement(0, x + 4, 20)]
+        report = validator.check(fp, layout, bed, 2, 0)
+        assert report.min_gap == gap and report.ok == (gap >= 2)
+        assert validator.check(part, layout, bed, 2, 0).min_gap == gap + 4
+    # Turned back, only the edge below the part counts.
+    assert validator.check(fp, [Placement(0, 10, 6)], bed, 2, 0).min_edge == 1
+    assert not validator.check(fp, [Placement(90, 10, 6), Placement(0, 60, 60)], bed, 2, 2).ok
+
+
+def test_solver_threads_keep_the_language():
+    from orcanest.i18n import chinese
+    token = chinese.set(True)
+    try:
+        log = nest(box(0, 0, 10, 10), box(0, 0, 60, 60), NestParams(max_count=4, time_limit=2)).log
+    finally:
+        chinese.reset(token)
+    assert any("当前最佳 4 件" in line for line in log) and not any("Best so far" in line for line in log)
+
+
+def test_fewer_rotations_are_tried_where_support_differs_a_lot():
+    from orcanest import pipeline
+    from orcanest.nesting import Nester
+    part = box(-5, -5, 5, 5)
+    # Four arms in the frame of the part, each printed in one rotation only.
+    arms = {0: box(5, -5, 25, 5), 90: box(-5, 5, 5, 15), 180: box(-25, -5, -5, 5), 270: box(-5, -15, 5, -5)}
+    fp = geo.simplify_footprint(part, 1, clearance=.5, angles=(0, 90, 180, 270), outlines={a: part.union(o) for a, o in arms.items()})
+    single, pair = fp.narrower = geo.narrower(fp, 1)
+    assert single.angles in ((90,), (270,)) and pair.angles == (90, 270) and pair.clearance == .5
+    assert single.solver.area < pair.solver.area < .6 * fp.solver.area
+    choices = pipeline._choices([geo.simplify_footprint(part, 1), fp])
+    assert [c.name for c in choices] == ["0/90/180/270", str(single.angles[0]), "90/270"]
+    solver = Nester(choices, box(0, 0, 200, 200), NestParams(), quantities=(1, 1))
+    assert [way.choice.name for way in solver.ways] == [str(single.angles[0]), "90/270", "0/90/180/270", str(single.angles[0])]
+    assert [way.name.split(" · ")[0] for way in solver.ways] == ["0/180", "90deg", "free", "15deg"]
+    # The usual case: all directions need about the same space.
+    even = {a: part.union(arms[0]).union(box(0, 5, 1 + a / 900, 6)) for a in arms}
+    assert geo.narrower(geo.simplify_footprint(part, 1, angles=tuple(arms), outlines=even), 1) == ()
+    assert geo.narrower(single, 1) == ()

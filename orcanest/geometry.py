@@ -6,7 +6,7 @@ from __future__ import annotations
 import math
 import os
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import shapely
@@ -196,6 +196,13 @@ class Footprint:
     exact: BaseGeometry       # true projection, local frame (instance origin = 0,0)
     solver: BaseGeometry      # simplified, including the one-sided clearance
     clearance: float = 0.0
+    angles: tuple[int, ...] = ()      # the only rotations allowed, or none given for a free choice
+    outlines: dict[int, BaseGeometry] = field(default_factory=dict)   # with support, for each of them
+    narrower: tuple[Footprint, ...] = ()    # fewer rotations, with a clearly smaller solver shape
+
+    def at(self, angle: float) -> BaseGeometry:
+        """What to keep clear when turned by this angle, still in the local frame."""
+        return self.outlines[round(angle) % 360] if self.outlines else self.exact
 
     @property
     def area(self) -> float:
@@ -214,12 +221,32 @@ def build_footprint(world_vertices: np.ndarray, triangles: np.ndarray,
     return simplify_footprint(exact, exact.area, max_vertices)
 
 
-def simplify_footprint(exact: BaseGeometry, min_area: float, max_vertices: int = 100,
-                       clearance: float = 0.0) -> Footprint:
-    solver = drop_useless_holes(reserved(exact, clearance), min_hole_area=min_area)
+def simplify_footprint(exact: BaseGeometry, min_area: float, max_vertices: int = 100, clearance: float = 0.0,
+                       angles: tuple[int, ...] = (), outlines: dict[int, BaseGeometry] | None = None) -> Footprint:
+    # Support differs from one rotation to the next. The solver works with a
+    # single shape per part, so give it one that covers them all.
+    whole = _union(list(outlines.values())) if outlines else exact
+    solver = drop_useless_holes(reserved(whole, clearance), min_hole_area=min_area)
     solver = conservative_simplify(solver, max_vertices=max_vertices)
     solver = drop_useless_holes(solver, min_hole_area=min_area)
-    return Footprint(exact=exact, solver=solver, clearance=clearance)
+    return Footprint(exact, solver, clearance, angles, outlines or {})
+
+
+def narrower(fp: Footprint, min_area: float) -> tuple[Footprint, ...]:
+    """The best single rotation and the best two opposite ones, where they save a lot of space.
+
+    A branch to one side may reach out differently in every rotation, which
+    makes the shape that covers all of them far larger than each.
+    """
+    out = []
+    pairs = [(a, a + 180) for a in fp.angles if a + 180 in fp.angles]
+    for options in ([(a,) for a in fp.angles], pairs):
+        areas = {o: _union([fp.outlines[a] for a in o]).area for o in options if len(o) < len(fp.angles)}
+        if areas and min(areas.values()) < 0.95 * _union(list(fp.outlines.values())).area:
+            best = min(areas, key=areas.get)
+            out.append(simplify_footprint(fp.exact, min_area, clearance=fp.clearance, angles=best,
+                                          outlines={a: fp.outlines[a] for a in best}))
+    return tuple(out)
 
 
 def rotation_z(angle_deg: float) -> np.ndarray:

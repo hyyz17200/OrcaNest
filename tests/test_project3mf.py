@@ -33,6 +33,26 @@ def test_reads_orca_project(star_a1):
     assert v[:, 2].min() == pytest.approx(0, abs=1e-6)
 
 
+@pytest.mark.parametrize("across, up, filaments, expected", [
+    (["99.5%"], ["101%"], {1}, (99.5, 101)),
+    ("99.5%,98%", None, {2}, (98, 100)),            # a live project has strings
+    ("99.5%,98%", "100%", {1, 2}, (100, 100)),      # Orca switches it off
+    (["99.5%", "100%"], ["100%", "100%"], (), (99.5, 100)),
+    (None, None, {1}, (100, 100)),
+])
+def test_shrinkage_in_force(across, up, filaments, expected):
+    from orcanest.project3mf import shrinkage
+    assert shrinkage({"filament_shrink": across, "filament_shrinkage_compensation_z": up}, filaments) == expected
+
+
+def test_outlines_have_the_printed_size(star_a1):
+    p, q = Project3MF(star_a1), Project3MF(star_a1)
+    q.project_settings["filament_shrink"] = ["80%"]
+    a, b = (pipeline.prepare(x, "2").footprints[0].exact for x in (p, q))
+    # Enlarged about the origin of the instance, not about the middle of the outline.
+    assert b.bounds == pytest.approx([1.25 * v for v in a.bounds]) and b.area == pytest.approx(1.5625 * a.area)
+
+
 def _with_stale_slice(src, dst):
     """Copy of the project that pretends to be sliced (gcode + md5 + pattern json)."""
     with zipfile.ZipFile(src) as z, zipfile.ZipFile(dst, "w") as o:

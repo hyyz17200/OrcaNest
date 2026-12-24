@@ -2,6 +2,8 @@
 
 import importlib
 import json
+import os
+import subprocess
 import sys
 import threading
 import time
@@ -11,6 +13,9 @@ import numpy as np
 import types
 
 import pytest
+from shapely.geometry import box
+
+from slicer import Slicer, export
 
 
 class _Win:
@@ -63,6 +68,14 @@ def _fake_orca():
             return {"printable_area": "0x0,256x0,256x256,0x256", "bed_exclude_area": "0x0",
                     **reg.get("settings", {})}.get(k)
 
+        def current_process_preset(self):
+            return NS(config_keys=lambda: list(reg["preset"]), config_value=reg["preset"].get)
+
+        current_printer_preset = current_process_preset
+
+        def current_filament_presets(self):
+            return [self.current_process_preset(), None]
+
     orca.base = base
     orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=ScriptPluginCapabilityBase)
     orca.ExecutionResult = ExecutionResult
@@ -70,7 +83,7 @@ def _fake_orca():
     orca.register_capability = lambda cls: reg["caps"].append(cls)
     orca.request_permissions = lambda **kw: reg.__setitem__("perms", kw)
     reg.update(calls=[], errors=[], closed=False, plate=0, current=0, origin=[0, 0],
-               first_origin=[0, 0], locked=False, other_plates={})
+               first_origin=[0, 0], locked=False, other_plates={}, preset={"tree_support_branch_angle": "45"}, exports=[])
     matrix = np.eye(4)
     matrix[:3, 3] = [100, 100, 5]
     matrix[:2, :2] = [[0, -1], [1, 0]]
@@ -79,12 +92,13 @@ def _fake_orca():
     reg["vertices"] = v
     mesh = NS(vertices=lambda: v, triangles=lambda: np.array([[0, 1, 2], [0, 2, 3]]))
     vol = NS(id=lambda: 64, matrix=lambda: np.eye(4), is_model_part=lambda: True, config_keys=lambda: [],
-             facets_count=lambda: 2, mesh=lambda: mesh)
+             facets_count=lambda: 2, mesh=lambda: mesh, type=lambda: "ModelVolumeType.ModelPart")
     inst = NS(id=lambda: 55, matrix=matrix.copy, printable=True, offset=lambda: matrix[:3, 3],
               rotation=lambda: (0, 0, np.pi/2), scaling_factor=lambda: (1, 1, 1), mirror=lambda: (1, 1, 1))
     reg["instances"] = [inst]
     obj = NS(id=lambda: 42, name="square", printable=True, instances=lambda: reg["instances"], volumes=lambda: [vol],
-             config_keys=lambda: list(reg.get("overrides", {})), config_value=lambda k: reg["overrides"][k])
+             config_keys=lambda: list(reg.get("overrides", {})), config_value=lambda k: reg["overrides"][k],
+             is_fdm_support_painted=lambda: reg.get("painted", False), has_custom_layering=lambda: False)
     model = NS(current_plate_index=lambda: reg["current"], id=lambda: 1, objects=lambda: [obj])
     items = [dict(index=0, id=55, scale=[1,1,1], mirrored=False, printable=True, offset=[100, 100, 5], rotation_deg=[0, 0, 90])]
     reg["items"] = items
@@ -113,7 +127,7 @@ def _fake_orca():
             return dict(plates=[dict(index=p, objects=[dict(index=0, id=42, parts=parts, instances=g)])
                                 for p, g in groups.items()], outside=[])
         assert not reg["windows"][-1].open
-        if name in ("undo", "plate_slice", "project_export"):
+        if name in ("undo", "plate_slice"):
             return reg[name](args)
         assert args["object_id"] == 42 and args["object"] == 0
         if name == "object_set_instances" and reg.get("fail") == "count":
@@ -144,13 +158,19 @@ def _fake_orca():
         assert args["plates"] == reg["plate"]
         return dict(status="done", plates=[dict(index=reg["plate"], outcome="ok", time="1h 2m", filament_g=12.34)])
 
-    def project_export(args):
-        assert args["format"] == "gcode" and args["overwrite"]
-        with open(args["path"], "w", encoding="utf-8") as file:
-            file.write(reg["gcode"])
-        return {"export": "ok"}
+    def export_3mf_copy(path):
+        assert reg["windows"][-1].open
+        reg["exports"].append(path)
+        if reg.get("fail") == "export":
+            raise RuntimeError("disk full")
+        export(path, [(o.name, [i.matrix() for i in o.instances()]) for o in model.objects()], reg.get("project"))
 
-    reg.update(history=[], undo=undo, plate_slice=plate_slice, project_export=project_export, notes=[])
+    def storage():
+        if reg["windows"] and reg["windows"][-1].open:
+            raise RuntimeError("plugin.storage() must be called from a plugin callback")
+        return reg.get("storage")
+
+    reg.update(history=[], undo=undo, plate_slice=plate_slice, notes=[])
     progress = NS(update=lambda *a: True, close=lambda: reg.update(closed=True))
     orca.host = NS(app_language=lambda: "zh_CN", ui=NS(create_window=create_window, WINDOW_MODAL=1,
                          create_progress_dialog=lambda *args: progress,
@@ -158,7 +178,7 @@ def _fake_orca():
                          push_notification=lambda *args: reg["notes"].append(args),
                          NotificationLevel=NS(HintNotificationLevel="hint", WarningNotificationLevel="warning",
                                               RegularNotificationLevel="regular")),
-                   plugin=NS(storage=lambda: reg["storage"]),
+                   plugin=NS(storage=storage), plater=lambda: NS(export_3mf_copy=export_3mf_copy),
                    tools=NS(call=call), preset_bundle=lambda: _Bundle(), model=lambda: model)
     return orca, reg
 
@@ -191,7 +211,7 @@ def opened(plugin_mod):
     pkg, reg = plugin_mod
     assert pkg.OrcaNestPlugin in reg["plugins"]
     pkg.OrcaNestPlugin().register_capabilities()
-    assert reg["perms"] == {"threading": True, "tools": True}
+    assert reg["perms"] == {"threading": True, "tools": True, "process": [sys.executable]}
     assert reg["caps"] == [pkg.OrcaNestScript]
     cap = pkg.OrcaNestScript()
     return cap, open_window(cap, reg), reg
@@ -238,6 +258,27 @@ def test_plugin_registration_and_flow(plugin_mod):
     for inst, p in zip(reg["items"], places):
         assert inst["offset"] == pytest.approx([p.x, p.y, 5])
         assert inst["rotation_deg"] == pytest.approx([0, 0, 90+p.angle])
+
+
+def test_loading_asks_the_user_nothing(tmp_path):
+    """Orca would ask about files opened by handle, and about the computer's name as network access."""
+    code = """
+import platform, sys
+from orcanest._compat import import_packingsolver, quiet_imports
+asked = []
+sys.addaudithook(lambda event, args: asked.append((event, args)) if event.startswith("socket")
+                 or event == "open" and isinstance(args[0], int) else None)
+with quiet_imports():
+    from orcanest import orca_bridge, session
+    import_packingsolver()
+assert "shapely" in sys.modules and not asked, asked
+assert platform.node() and not sys.dont_write_bytecode
+"""
+    env = {**os.environ, "PYTHONPYCACHEPREFIX": str(tmp_path)}      # as after a fresh installation
+    env.pop("PYTHONDONTWRITEBYTECODE", None)
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    done = subprocess.run([sys.executable, "-c", code], env=env, cwd=root, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
 
 
 def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
@@ -358,6 +399,50 @@ def test_unfinished_call_is_not_rolled_back(plugin_mod):
     assert not any(name == "undo" for name, _ in reg["calls"])
 
 
+BUSY = "The UI thread is busy and did not run the call; it was not run, so it is safe to retry"
+
+
+def test_calls_that_orca_was_too_busy_for_are_repeated(plugin_mod):
+    cap, win, reg = solved(plugin_mod)
+    host = sys.modules["orca"].host
+    real, refused = host.tools.call, []
+
+    def call(name, args):
+        step = name, args.get("instance")
+        if args.get("instance", 3) == 3 and step not in refused:
+            refused.append(step)
+            raise RuntimeError(BUSY)
+        return real(name, args)
+
+    host.tools.call = call
+    win.kw["on_message"](dict(type="apply", **REQUEST, slice=True))
+    wait_closed(cap)
+    assert {"object_set_instances", "object_transform", "plate_slice", "app_state"} <= {name for name, _ in refused}
+    assert not reg["errors"] and len(reg["items"]) == 12
+    assert sum(name == "object_transform" for name, _ in reg["calls"]) == 12
+    level, text, *_ = reg["notes"][0]
+    assert level == "hint" and "1h 2m" in text
+
+
+def test_only_calls_that_did_nothing_are_repeated(plugin_mod):
+    from orcanest.orca_bridge import command
+    calls = []
+
+    def host(message):
+        def call(name, args):
+            calls.append(name)
+            raise RuntimeError(message)
+        return NS(tools=NS(call=call))
+
+    with pytest.raises(RuntimeError, match="safe to retry"):
+        command(host(BUSY), "app_state", wait=.5)
+    assert 2 <= len(calls) <= 4
+    calls.clear()
+    with pytest.raises(RuntimeError, match="already ran"):
+        command(host("Part of this call already ran, but the UI thread then did not run its next step"), "app_state")
+    assert len(calls) == 1
+
+
 def applied(plugin_mod, **extra):
     cap, win, reg = solved(plugin_mod)
     before = copy.deepcopy(reg["items"])
@@ -432,103 +517,6 @@ def test_slice_problems_keep_layout_and_undo_link(plugin_mod, reply, expected):
     assert level == "warning" and expected in text
     click()
     until(lambda: reg["items"] == before)
-
-
-def ring(kind, x0, y0, x1, y1, width=.4):
-    """One closed rectangle of a feature."""
-    path = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)]
-    return "\n".join([f"G1 X{x0} Y{y0} F900", f"; FEATURE: {kind}", f"; LINE_WIDTH: {width}",
-                      *(f"G1 X{x} Y{y} E1" for x, y in path[1:])]) + "\n"
-
-
-SQUARE_GCODE = ("M83\n" + ring("Brim", 90, 90, 110, 110) + "; printing object square id:0 copy 0\n"
-                + ring("Outer wall", 95.2, 95.2, 104.8, 104.8) + "; stop printing object square id:0 copy 0\n")
-
-
-def measured(plugin_mod, tmp_path, params, gcode=SQUARE_GCODE):
-    """Open, ask for a measurement, and return the window that opens afterwards."""
-    cap, win, reg = opened(plugin_mod)
-    cap.active.session.join()
-    reg.update(storage=str(tmp_path), gcode=gcode)
-    first = cap.active
-    win.kw["on_message"](dict(type="measure", recipe={"42": 2}, params=params))
-    until(lambda: cap.active is not first and len(reg["windows"]) == 2 or reg["errors"])
-    assert not reg["errors"]
-    win = reg["windows"][-1]
-    win.kw["on_message"]({"type": "ready"})
-    cap.active.session.join()
-    return cap, win, reg
-
-
-def test_measure_fills_reserves_and_reopens(plugin_mod, tmp_path):
-    cap, win, reg = measured(plugin_mod, tmp_path, dict(spacing="4", clearances={"42": 1}))
-    restore = _wait(win, "restore")
-    assert restore["recipe"] == {"42": 2} and restore["params"]["spacing"] == "4"
-    # Corner of the brim: 5 mm out on both axes, plus half a line.
-    assert restore["params"]["clearances"] == {"42": 7.3}
-    assert "Brim 7.3" in restore["notes"][0] and "1 → 7.3 mm" in restore["notes"][0]
-    assert _wait(win, "loaded")["objects"][0]["clearance"] == 7.3
-    assert not list(tmp_path.iterdir()) and len(reg["items"]) == 1
-    names = [name for name, _ in reg["calls"]]
-    assert names.index("plate_slice") < names.index("project_export") < names.index("view_set")
-    win.close()
-    wait_closed(cap)
-
-
-def test_measure_keeps_a_result_it_does_not_change(plugin_mod, tmp_path):
-    cap, win, reg = opened(plugin_mod)
-    cap.active.session.join()
-    reg.update(storage=str(tmp_path), gcode=SQUARE_GCODE)
-    request = dict(recipe={"42": 1}, params=dict(max_count=3, time_limit=1, clearances={"42": 7.3}))
-    win.kw["on_message"](dict(type="start", **request))
-    cap.active.session.join()
-    first = cap.active
-    win.kw["on_message"](dict(type="measure", **request))
-    until(lambda: cap.active is not first and len(reg["windows"]) == 2)
-    win = reg["windows"][-1]
-    win.kw["on_message"]({"type": "ready"})
-    cap.active.session.join()
-    assert _wait(win, "result")["count"] == 3
-    win.kw["on_message"](dict(type="apply", **request))
-    wait_closed(cap)
-    assert not reg["errors"] and len(reg["items"]) == 3
-
-
-@pytest.mark.parametrize("problem, expected", [
-    ("cancelled", "切片已取消"), ("shifted", "对不上"), ("edited", "已变化")])
-def test_failed_measurement_returns_to_the_same_inputs(plugin_mod, tmp_path, problem, expected):
-    pkg, reg = plugin_mod
-    gcode = SQUARE_GCODE
-    real = reg["plate_slice"]
-    if problem == "cancelled":
-        reg["plate_slice"] = lambda args: dict(status="done", plates=[dict(index=0, outcome="cancelled")])
-    elif problem == "shifted":
-        gcode = gcode.replace("X95.2", "X45.2").replace("X104.8", "X54.8")
-    else:
-        def edit(args):
-            reg["items"][0]["offset"][0] = reg["matrix"][0, 3] = 130
-            return real(args)
-        reg["plate_slice"] = edit
-    cap, win, reg = measured(plugin_mod, tmp_path, dict(spacing="4", clearances={"42": 1}), gcode)
-    assert expected in _wait(win, "notice")["text"]
-    assert win.posted[-1]["type"] == "notice"
-    if problem == "edited":
-        assert not any(m["type"] == "restore" for m in win.posted)
-    else:
-        assert _wait(win, "restore")["params"] == dict(spacing="4", clearances={"42": 1})
-    win.close()
-    wait_closed(cap)
-
-
-def test_post_processing_scripts_block_measuring(plugin_mod):
-    cap, win, reg = opened(plugin_mod)
-    cap.active.session.join()
-    reg["settings"] = {"post_process": '"C:/upload.bat"'}
-    win.kw["on_message"](dict(type="measure", recipe={"42": 1}, params={}))
-    assert "后处理脚本" in win.posted[-1]["text"] and win.open
-    win.close()
-    wait_closed(cap)
-    assert not any(name == "plate_slice" for name, _ in reg["calls"])
 
 
 def test_off_plate_not_target(plugin_mod):
@@ -619,9 +607,11 @@ def test_shrink_never_deletes_another_plates_instance(plugin_mod):
 def test_preferences_survive_close_without_solving_and_ignore_tower(plugin_mod):
     cap, win, reg = opened(plugin_mod)
     cap.active.session.join()
-    settings = dict(max_count=14, spacing=2.3, margin=4, time_limit=25, rotation_step=180)
+    settings = dict(max_count=14, spacing=2.3, margin=4, time_limit=25, rotation_step=45, support_rotation=360,
+                    avoid_supports=False)
     win.kw["on_message"]({"type": "preferences", "params": dict(settings, avoid_prime_tower=True, object=42)})
-    win.kw["on_message"]({"type": "preferences", "params": {"spacing": "", "rotation_step": 57}})
+    win.kw["on_message"]({"type": "preferences", "params": {"spacing": "", "rotation_step": 57, "support_rotation": 45,
+                                                            "avoid_supports": "no"}})
     win.close()
     wait_closed(cap)
     assert json.loads(reg["config"]) == {"params": settings}
@@ -685,7 +675,7 @@ def test_painting_counts_and_helpers_do_not(plugin_mod):
     wait_closed(cap)
 
 
-def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False):
+def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False, overrides=None):
     """Add a distinct template, stable IDs and a separate instance list to fake Orca."""
     host = pkg.plugin.orca.host
     model = host.model()
@@ -705,9 +695,10 @@ def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False):
     mesh = NS(vertices=lambda: np.array([[0., 0, 0], [width, 0, 0], [width, height, 0], [0, height, 0]]),
               triangles=lambda: np.array([[0, 1, 2], [0, 2, 3]]))
     vol = NS(id=lambda: 1000+oid, matrix=lambda: np.eye(4), is_model_part=lambda: True, config_keys=lambda: [],
-             facets_count=lambda: 2, mesh=lambda: mesh)
+             facets_count=lambda: 2, mesh=lambda: mesh, type=lambda: "ModelVolumeType.ModelPart")
     objects.append(NS(id=lambda: oid, name=name, printable=True, instances=lambda: instances,
-                      volumes=lambda: [vol], config_keys=lambda: []))
+                      volumes=lambda: [vol], config_keys=lambda: list(overrides or {}), config_value=lambda k: overrides[k],
+                      is_fdm_support_painted=lambda: False, has_custom_layering=lambda: False))
     model.objects = lambda: objects
 
     def call(action, args):
@@ -1081,13 +1072,14 @@ def test_window_language_and_worker_messages(plugin_mod, language, zh):
                 raise RuntimeError("GUI unavailable")
             return language
         host.app_language = language_code
-    reg["settings"] = {"enable_support": "1"}
+    reg["settings"] = {"brim_type": "auto_brim"}
     cap, win, reg = solved(plugin_mod)
     html = win.kw["html"]
+    assert "[hidden]{display:none!important}" in html    # rows set a display of their own
     assert ("开始优化" if zh else "Optimize") in html and "[[" not in html
     if not zh:
         assert not re.search(r"[一-鿿]", html + json.dumps(win.posted, ensure_ascii=False))
-    assert ("支撑" if zh else "Supports") in _wait(win, "loaded")["warnings"][0]
+    assert ("不为 Brim 留位置" if zh else "No room is kept for brims") in _wait(win, "loaded")["warnings"][0]
     assert ("校验后" if zh else "Validated") in [m["line"] for m in win.posted if m["type"] == "log"][-1]
     win.kw["on_message"](dict(type="apply", recipe={}, params={}))
     assert ("重新优化" if zh else "Optimize again") in win.posted[-1]["message"]

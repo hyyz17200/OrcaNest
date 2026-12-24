@@ -10,9 +10,28 @@ the DLL search path - only when the normal import fails.
 from __future__ import annotations
 
 import os
+import platform
 import sys
+from contextlib import contextmanager
 
 _dll_handle = None
+
+
+@contextmanager
+def quiet_imports():
+    """Import modules without two steps that Orca would ask the user to allow.
+
+    Python writes its bytecode cache through file handles, and Orca cannot see
+    which files those are. Shapely wants to know the operating system, for which
+    Python on Windows also looks up the computer's name: network access to Orca.
+    """
+    write, node, known = sys.dont_write_bytecode, platform._node, platform._uname_cache
+    sys.dont_write_bytecode = True
+    platform._node = lambda default="": default
+    try:
+        yield
+    finally:
+        sys.dont_write_bytecode, platform._node, platform._uname_cache = write, node, known
 
 
 def import_packingsolver():
@@ -30,3 +49,11 @@ def import_packingsolver():
         import packingsolver.irregular  # noqa: F401
     import packingsolver
     return packingsolver
+
+
+def program() -> str:
+    """The running OrcaSlicer. It also slices from the command line."""
+    if sys.platform.startswith("linux"):
+        # An AppImage is mounted under another path every time.
+        return os.environ.get("APPIMAGE") or os.path.realpath("/proc/self/exe")
+    return sys.executable

@@ -62,7 +62,11 @@ def _pose(obj) -> list:
 
 
 class Memory:
-    """Persist unambiguous saved objects. Keep untitled and duplicate objects session-local."""
+    """Persist unambiguous saved objects. Keep untitled and duplicate objects session-local.
+
+    ``unsure`` lists supported objects whose reserve may be meant to cover their support:
+    it was saved before 0.6, or entered while real support was not kept clear.
+    """
 
     def __init__(self, project, path: str, config: dict, temporary: dict):
         saved = config.get("clearances")
@@ -70,6 +74,8 @@ class Memory:
         self.keys = {}
         self.values = {}
         self.changed_pose = set()
+        self.supported = project.supported
+        self.unsure = set()
         plate = project.plate.index
         identities = {oid: _identity(project, obj) for oid, obj in project.objects.items()}
         counts = Counter(identities.values())
@@ -92,13 +98,20 @@ class Memory:
             self.values[oid] = value
             if entry.get("pose") != pose:
                 self.changed_pose.add(oid)
+            if value and oid in self.supported and not entry.get("besides_support"):
+                self.unsure.add(oid)
 
-    def update(self, values: dict[str, float]):
+    def update(self, values: dict[str, float], besides_support: bool = True):
+        """``besides_support`` tells that real support is kept clear on top of these values."""
         for oid, value in values.items():
+            if besides_support:
+                self.unsure.discard(oid)
+            elif oid in self.supported and value != self.values.get(oid, 0.0):
+                self.unsure.add(oid)
             store, key, pose = self.keys[oid]
             store.pop(key, None)
             if value:
-                store[key] = {"mm": value, "pose": pose}
+                store[key] = {"mm": value, "pose": pose, "besides_support": oid not in self.unsure}
             self.values[oid] = value
             # Keep the plugin's preference file bounded across projects.
             while len(store) > 1000:

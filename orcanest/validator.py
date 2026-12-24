@@ -35,11 +35,19 @@ class Report:
         return not self.violations
 
 
-def check(part: BaseGeometry | tuple[BaseGeometry, ...], placements: list[Placement], bed: Polygon,
+Part = BaseGeometry | geo.Footprint
+
+
+def check(part: Part | tuple[Part, ...], placements: list[Placement], bed: Polygon,
           spacing: float, margin: float, obstacles: list[BaseGeometry] | None = None, *,
           clearances: tuple[float, ...] = (), obstacle_clearances: tuple[float, ...] = ()) -> Report:
     parts = part if isinstance(part, tuple) else (part,)
-    shapes = [geo.place(parts[p.part], p.angle, p.x, p.y) for p in placements]
+
+    def outline(p):
+        shape = parts[p.part]
+        return shape.at(p.angle) if isinstance(shape, geo.Footprint) else shape
+
+    shapes = [geo.place(outline(p), p.angle, p.x, p.y) for p in placements]
     extras = [clearances[p.part] if clearances else 0.0 for p in placements]
     return check_shapes(shapes, extras, bed, spacing, margin, obstacles, obstacle_clearances)
 
@@ -96,7 +104,7 @@ def check_shapes(shapes: list[BaseGeometry], extras: list[float], bed: Polygon,
     return rep
 
 
-def legalize(part: BaseGeometry | tuple[BaseGeometry, ...], placements: list[Placement], bed: Polygon, spacing: float,
+def legalize(part: Part | tuple[Part, ...], placements: list[Placement], bed: Polygon, spacing: float,
              margin: float, obstacles: list[BaseGeometry] | None = None,
              quantities: tuple[int, ...] = (1,), *, clearances: tuple[float, ...] = (),
              obstacle_clearances: tuple[float, ...] = ()) -> tuple[list[Placement], Report]:

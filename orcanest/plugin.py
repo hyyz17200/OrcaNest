@@ -10,6 +10,7 @@ import traceback
 import orca
 
 from . import __version__
+from ._compat import program, quiet_imports
 from .ui_page import page_html
 
 
@@ -18,6 +19,7 @@ class OrcaNestScript(orca.script.ScriptPluginCapabilityBase):
         super().__init__(*args, **kwargs)
         self.active = None
         self.temporary_clearances = {}
+        self.outlines = {}  # support outlines, as long as Orca runs
         self.last = None  # session of a window closed without applying
         self.undo = None  # the newest applied layout's undo link
 
@@ -46,11 +48,6 @@ class OrcaNestScript(orca.script.ScriptPluginCapabilityBase):
         undo = None
         try:
             window.finish()
-            while window.measuring is not None:
-                resume = window.measure()
-                window = self.active = Window(self, window.session, resume)
-                window.open()
-                window.finish()
             if window.plan is not None:
                 undo = window.apply()
         except Exception as exc:
@@ -110,8 +107,10 @@ class UndoLink:
 
 
 class Window:
-    def __init__(self, capability, last=None, resume=None):
-        from .session import Session
+    def __init__(self, capability):
+        with quiet_imports():
+            from . import orca_bridge  # noqa: F401, for the methods below
+            from .session import Session
         self.lang_zh = chinese.get()
         self.capability = capability
         self.config = {}
@@ -119,11 +118,9 @@ class Window:
         self.params = {}
         self.session = Session(self.post)
         self.closed = threading.Event()
-        self.last = last or capability.last
-        self.resume = resume    # inputs to restore after measuring
+        self.last = capability.last
         self.plan = None
         self.slice = False
-        self.measuring = None
         self.win = None
 
     def open(self):
@@ -137,13 +134,14 @@ class Window:
             raise ValueError(tr("Add a model first.", "请先添加模型"))
         self.name = state["project"]["name"] or tr("Untitled project", "未命名工程")
         self.path = state["project"].get("path") or ""
+        self.storage = orca.host.plugin.storage()   # not available to window callbacks
         self.win = orca.host.ui.create_window(
             html=page_html(self.lang_zh), title=f"OrcaNest {__version__}", width=1040, height=735,
             style=orca.host.ui.WINDOW_MODAL, on_message=self.on_message, on_close=self.on_close)
 
     def on_close(self, *args):
-        self.session.cancel()
         self.closed.set()
+        self.session.cancel()
 
     def post(self, payload):
         if not self.closed.is_set():
@@ -156,7 +154,7 @@ class Window:
             if isinstance(msg, str):
                 msg = json.loads(msg)
             kind = msg.get("type")
-            if self.closed.is_set() or self.plan is not None or self.measuring is not None:
+            if self.closed.is_set() or self.plan is not None:
                 return
             if kind == "ready" and self.session.project is None:
                 from .orca_bridge import LiveProject
@@ -168,18 +166,21 @@ class Window:
                 self.post({"type": "init", "name": self.name, "plate": self.plate.label,
                            "params": self.params.copy()})
                 self.session.load(project, self.path, self.config, self.capability.temporary_clearances,
-                                  self.last, self.resume)
+                                  self.last, self.capability.outlines)
                 self.last = self.capability.last = None
             elif kind == "preferences":
                 self.params.update(preferences(msg.get("params")))
                 if self.session.memory and "clearances" in msg.get("params", {}):
                     from .clearance import parse
-                    self.session.memory.update(parse(msg["params"]["clearances"], self.session.project.objects))
+                    self.session.memory.update(parse(msg["params"]["clearances"], self.session.project.objects),
+                                               self.params.get("avoid_supports", True))
             elif kind == "inspect" and self.session.memory:
                 self.session.inspect(msg["revision"], msg["params"])
             elif kind == "start" and not self.session.busy:
                 self.params.update(preferences(msg["params"]))
                 self.session.start(msg["recipe"], msg["params"])
+            elif kind == "copy":
+                self.session.copied(self.storage, orca.host.plater().export_3mf_copy)
             elif kind == "discard":
                 self.session.discard()
             elif kind == "cancel":
@@ -189,17 +190,6 @@ class Window:
                     raise ValueError(tr("Layout settings changed. Optimize again.", "排版设置已变化，请重新优化"))
                 self.slice = msg.get("slice") is True
                 self.plan = self.session.project.plan(orca.host, self.session.result)
-                self.win.close()
-            elif kind == "measure" and self.session.memory and not self.session.busy:
-                from .orca_bridge import has_scripts
-                if has_scripts(orca.host):
-                    self.post({"type": "notice", "text": tr(
-                        "Measuring exports G-code, which would run this process preset's post-processing scripts. "
-                        "Enter the reserves manually, or clear the scripts first.",
-                        "实测需要导出 G-code，会触发当前工艺里的后处理脚本。请手动填写预留，或先清空脚本")})
-                    return
-                self.params.update(preferences(msg["params"]))
-                self.measuring = (msg["recipe"], msg["params"])
                 self.win.close()
         except Exception as exc:
             traceback.print_exc()
@@ -251,20 +241,10 @@ class Window:
         link.notify(text, warning)
         return link
 
-    def measure(self):
-        """Slice and read the plate while the window is closed. Return the inputs to restore."""
-        from .orca_bridge import measure_plate
-        from .session import Resume, error_text
-        recipe, params = self.measuring
-        try:
-            return Resume(recipe, params, measure_plate(orca.host, self.rows, self.plate, self.session.projections))
-        except Exception as exc:
-            traceback.print_exc()
-            return Resume(recipe, params, error=error_text(exc))
-
 
 @orca.plugin
 class OrcaNestPlugin(orca.base):
     def register_capabilities(self):
-        orca.request_permissions(threading=True, tools=True)
+        # Orca itself is started in the background to slice a copy of the project.
+        orca.request_permissions(threading=True, tools=True, process=[program()])
         orca.register_capability(OrcaNestScript)
