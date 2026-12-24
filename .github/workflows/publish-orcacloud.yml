@@ -1,0 +1,42 @@
+# Publishes the wheel attached to a GitHub release to Orca Cloud.
+# Attach the wheel before publishing the release; pre-releases are skipped.
+# Guide: https://cloud.orcaslicer.com/wiki/#publish-from-github
+name: Publish to OrcaCloud
+on:
+  release:
+    types: [published]
+permissions:
+  id-token: write
+  contents: read
+env:
+  # Not a secret: Orca Cloud only accepts runs from the connected repository.
+  PUBLISH_URL: "https://api.orcaslicer.com/api/v1/plugin-publish/plugins/44ce126e-4428-4aae-96f3-5c157a8573c9/releases"
+jobs:
+  publish:
+    if: ${{ !github.event.release.prerelease }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download wheel from the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "*.whl" --dir upload
+      - name: Publish release to OrcaCloud
+        run: |
+          set -euo pipefail
+          oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
+          version="${GITHUB_REF_NAME#v}"
+          changelog="$(jq -r '.release.body // ""' "$GITHUB_EVENT_PATH" | head -c 4000)"
+          metadata="$(jq -cn --arg version "$version" --arg changelog "$changelog" \
+            '{version: $version} + (if $changelog == "" then {} else {changelog: $changelog} end)')"
+          args=(--form-string "metadata=$metadata")
+          for file in upload/*.whl; do args+=(-F "files=@$file"); done
+          status="$(curl -sS -o response.json -w '%{http_code}' \
+            -H "Authorization: Bearer $oidc_token" "${args[@]}" "$PUBLISH_URL")"
+          # Public logs: print only the status and version, never the whole response.
+          if [ "$status" != "201" ]; then
+            echo "Publish failed with HTTP $status" >&2
+            jq -c '.error // .' response.json >&2 || true
+            exit 1
+          fi
+          jq -c --arg status "$status" '{status: $status, version}' response.json
