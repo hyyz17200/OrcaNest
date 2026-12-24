@@ -899,6 +899,25 @@ def test_painting_counts_and_helpers_do_not(plugin_mod):
     wait_closed(cap)
 
 
+def test_mixed_filament_prints_with_the_others(plugin_mod):
+    """A slot that mixes two filaments needs the prime tower, and a larger one if it splits the layers."""
+    reg = plugin_mod[1]
+    reg["settings"] = dict(enable_prime_tower="1", layer_height="0.2", filament_colour="#000;#fff;#888",
+                           filament_is_mixed="0,0,1", filament_mixed_components=";;1,2")
+    reg["parts"] = [dict(type="part", filament=3)]
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    loaded, whole = _wait(win, "loaded"), cap.active.session.project.bed().prime_tower
+    assert loaded["filaments"] == [1, 2] and loaded["avoid_prime_tower"]
+    win.close()
+    wait_closed(cap)
+    reg["settings"]["enable_mixed_color_sublayer"] = "1"
+    win, _ = reopened(cap, reg)
+    assert cap.active.session.project.bed().prime_tower.area > whole.area * 1.1
+    win.close()
+    wait_closed(cap)
+
+
 def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False, overrides=None):
     """Add a distinct template, stable IDs and a separate instance list to fake Orca."""
     host = pkg.plugin.orca.host

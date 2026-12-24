@@ -19,7 +19,7 @@ import numpy as np
 from . import clearance, nozzles, tower
 from .geometry import rotation_z
 from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, has_support
-from .settings import polygon, truthy
+from .settings import numbers, polygon, truthy
 
 _FEATURES = ("outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
              "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id")
@@ -28,7 +28,8 @@ _KEYS = (
     "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
     "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
-    "filament_colour", "timelapse_type", *clearance.SKIRT, *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
+    "filament_colour", "filament_is_mixed", "filament_mixed_components", "enable_mixed_color_sublayer",
+    "timelapse_type", *clearance.SKIRT, *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
 )
 
 
@@ -161,6 +162,14 @@ def assigned_filaments(row, settings, overrides, part_overrides):
     return {slot for slot in used if slot > 0}
 
 
+def mixed_filaments(settings) -> dict[int, set[int]]:
+    """Slots that stand for a mix of others. Orca prints with those, never with the slot itself."""
+    flags = numbers(settings.get("filament_is_mixed"))
+    mixes = str(settings.get("filament_mixed_components") or "").split(";")
+    return {slot: {int(n) for n in numbers(mix.strip('"')) if n > 0}
+            for slot, (flag, mix) in enumerate(zip(flags, mixes), 1) if flag}
+
+
 def _overrides(entity, keys):
     return {k: entity.config_value(k) for k in entity.config_keys() if k in keys}
 
@@ -284,6 +293,11 @@ class LiveProject(Scene):
         if colours:
             maximum = len(colours.split(";"))
             self.filaments = {slot for slot in self.filaments if 1 <= slot <= maximum}
+        mixed = mixed_filaments(self.project_settings)
+        if truthy(self.project_settings.get("enable_mixed_color_sublayer")) and not mixed.keys().isdisjoint(self.filaments):
+            # Every layer then consists of thinner ones in the colours of the mix, always in the same order.
+            self.project_settings["toolchange_ordering"] = "cyclic"
+        self.filaments = {n for slot in self.filaments for n in mixed.get(slot) or (slot,)}
         # The purge of a filament change needs the most room in the thinnest layer.
         self.project_settings["layer_height"] = min((float(h) for h in layers if h), default=None)
         bed = self.bed()
