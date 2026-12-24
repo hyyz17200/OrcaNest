@@ -2,7 +2,7 @@
 
 # OrcaNest
 
-**Fit more parts on every plate.** True-shape nesting for OrcaSlicer.
+**True-shape nesting for OrcaSlicer.** OrcaNest arranges parts by their real outline, so concave parts interlock.
 
 [简体中文](README.zh-CN.md)
 
@@ -32,7 +32,7 @@ OrcaNest uses the real outline, so concave parts interlock. The closer a part is
 You need **OrcaSlicer 2.6 or later**, which is currently a nightly build. Stable 2.5.x lacks the plugin API that OrcaNest uses.
 
 1. In OrcaSlicer, open **Plugins → Install plugin** and browse **Orca Cloud** (recommended).
-2. Find **OrcaNest** and install it. Orca downloads the Python packages it needs and asks you to allow them.
+2. Find [**OrcaNest**](https://cloud.orcaslicer.com/p/437a89bf0eab) and install it. Orca downloads the Python packages it needs and asks you to allow them.
 3. When the plugin first loads, allow it to run `orca-slicer`. It slices in the background to find the supports. Choosing No disables the plugin.
 
 To install by hand, download the `.whl` from [Releases](https://github.com/hyyz17200/OrcaNest/releases) and choose **Install local plugin**.

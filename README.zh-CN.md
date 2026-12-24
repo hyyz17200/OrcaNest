@@ -2,7 +2,7 @@
 
 # OrcaNest
 
-**让每一盘放下更多零件。** OrcaSlicer 异形排版插件。
+**OrcaSlicer 异形排版插件。** 按零件的真实轮廓排版，让带凹陷的零件互相嵌套。
 
 [English](README.md)
 
@@ -32,7 +32,7 @@ OrcaNest 按真实轮廓排版，让带凹陷的零件互相嵌套。零件越�
 需要 **OrcaSlicer 2.6 或更新版本**，目前是 nightly 版。稳定版 2.5.x 缺少本插件使用的接口。
 
 1. 在 OrcaSlicer 中打开 **Plugins → Install plugin**，浏览 **Orca Cloud**（推荐）。
-2. 找到 **OrcaNest** 并安装。Orca 会自动下载所需的 Python 包，并请你确认权限。
+2. 找到 [**OrcaNest**](https://cloud.orcaslicer.com/p/437a89bf0eab) 并安装。Orca 会自动下载所需的 Python 包，并请你确认权限。
 3. 首次加载时，允许插件运行 `orca-slicer`。它用来在后台切片，取得支撑轮廓。选「否」会停用插件。
 
 手动安装：从 [Releases](https://github.com/hyyz17200/OrcaNest/releases) 下载 `.whl`，选择 **Install local plugin**。
