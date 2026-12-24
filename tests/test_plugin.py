@@ -899,6 +899,22 @@ def test_painting_counts_and_helpers_do_not(plugin_mod):
     wait_closed(cap)
 
 
+@pytest.mark.parametrize("everywhere, plate, sequence, warned", [
+    ("1", {}, "by layer", True),
+    ("1", {"spiral_mode": False}, "by layer", False),
+    ("0", {"spiral_mode": True}, "by layer", True),
+    ("1", {"spiral_mode": True}, "by object", False),
+])
+def test_vase_mode_prints_one_part(plugin_mod, everywhere, plate, sequence, warned):
+    reg = plugin_mod[1]
+    reg.update(settings={"spiral_mode": everywhere}, grouping=plate, sequence=sequence)
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    assert any("旋转花瓶" in text for text in _wait(win, "loaded")["warnings"]) == warned
+    win.close()
+    wait_closed(cap)
+
+
 def test_mixed_filament_prints_with_the_others(plugin_mod):
     """A slot that mixes two filaments needs the prime tower, and a larger one if it splits the layers."""
     reg = plugin_mod[1]

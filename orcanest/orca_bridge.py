@@ -29,7 +29,7 @@ _KEYS = (
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
     "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
     "filament_colour", "filament_is_mixed", "filament_mixed_components", "enable_mixed_color_sublayer",
-    "timelapse_type", *clearance.SKIRT, *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
+    "timelapse_type", "spiral_mode", *clearance.SKIRT, *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
 )
 
 
@@ -101,6 +101,7 @@ class Plate:
     grouping: str = field(default="", compare=False)
     nozzles: tuple[int, ...] = field(default=(), compare=False)     # of every slot, counted from 1
     order: tuple[int, ...] = field(default=(), compare=False)       # of the filaments in a layer, if the user fixed it
+    vase: bool | None = field(default=None, compare=False)
 
     @property
     def label(self):
@@ -126,7 +127,7 @@ def current_plate(host):
     return Plate(active["index"], active["name"], (x - x0, y - y0),
                  tuple(tower) if tower else None, active["print_sequence"], changes,
                  active.get("filament_map_mode") or "", tuple(active.get("filament_map") or ()),
-                 tuple(fixed[0].get("order", ())))
+                 tuple(fixed[0].get("order", ())), active.get("spiral_mode"))
 
 
 def _slot(value):
@@ -221,6 +222,8 @@ class LiveProject(Scene):
         self.project_settings = {key: value for key in tower.KEYS if (value := bundle.full_config_value(key)) is not None}
         self.project_settings.update(self.stamp[1], print_sequence=plate.sequence,
                                      filament_map_mode=plate.grouping, filament_map=plate.nozzles)
+        if plate.vase is not None:
+            self.project_settings["spiral_mode"] = plate.vase
         if plate.order:
             self.project_settings.update(toolchange_ordering="cyclic", toolchange_cyclic_order=plate.order)
         if plate.tower is not None:

@@ -22,6 +22,7 @@ from . import geometry as geo
 from . import clearance, validator
 from .nesting import SAFETY, Choice, LayoutFn, NestParams, Nester
 from .project3mf import Bed, Placement, Scene, has_support, nested_path
+from .settings import truthy
 from .supports import Outline, Pose
 
 DEFAULT_BED = (256.0, 256.0)  # Bambu Lab A1, used only if the 3MF has no printer config
@@ -83,6 +84,9 @@ def project_warnings(project: Scene) -> list[str]:
     if str(project.project_settings.get("print_sequence", "")).lower() == "by object":
         out.append(tr("This project prints by object, which needs extra room for the toolhead. Switch to by layer, or increase the spacing.",
                       "工程设为逐件打印，喷头需要更大间隙。请改为逐层打印，或加大间距"))
+    elif truthy(project.project_settings.get("spiral_mode")):
+        out.append(tr("In spiral vase mode, Orca prints only one part per plate. To print more, switch to by object and increase the spacing.",
+                      "旋转花瓶模式下，Orca 一盘只打印一件。要打印多件，请改为逐件打印并加大间距"))
     if not getattr(project, "object_settings", None):     # The plugin sees supports and can keep room for brims.
         if has_support(project.project_settings):
             out.append(tr("The command line version does not see supports. Increase spacing, or use the plugin.",

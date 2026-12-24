@@ -146,6 +146,6 @@ python -m orcanest 工程.3mf --list      # 列出对象 ID
 - **独立命令行模式不识别支撑**，也不读取插件中记住的预留值。
 - 双喷嘴机型只用 Orca 的切片检查核对过，没有实机测试。
 - 后台切片只在 Windows 上测试过。插件需要运行 `orca-slicer` 的权限，选「否」后 Orca 会停用插件。
-- 工程为“逐件打印（by object）”时会警告：该模式需要喷头间隙，不适合密排。
+- 工程为“逐件打印（by object）”时会警告：该模式需要喷头间隙，不适合密排。旋转花瓶模式也会警告：逐层打印时 Orca 一盘只打印一件。
 - 点击「停止」后需等待当前求解子问题返回及最终校验完成。
 - PackingSolver 的扩展为 abi3 版本，依赖 `python3.dll`，而 Orca 内嵌 Python 只带 `python312.dll`；插件内附 CPython 3.12 官方 `python3.dll` 转发库（PSF 许可），仅在正常导入失败时启用（见 `_compat.py`）。
