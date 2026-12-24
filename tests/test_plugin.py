@@ -127,7 +127,7 @@ def _fake_orca():
                 owner = reg["other_plates"].get(item["id"], reg["plate"])
                 groups.setdefault(owner, []).append(copy.deepcopy(item))
             parts = reg.get("parts", [{"type": "part", "filament": 1}])
-            return dict(plates=[dict(index=p, objects=[dict(index=0, id=42, parts=parts, instances=g)])
+            return dict(plates=[dict(index=p, objects=[dict(index=0, id=42, parts=parts, instances=g, **reg.get("row", {}))])
                                 for p, g in groups.items()], outside=[])
         assert not reg["windows"][-1].open
         if name in ("undo", "plate_slice"):
@@ -773,6 +773,37 @@ def test_tower_uses_print_assignments(plugin_mod, enabled, parts, settings, over
     wait_closed(cap)
 
 
+@pytest.mark.parametrize("change", [
+    dict(parts=[dict(type="part", filament=slot) for slot in (1, 2, 3)]),
+    dict(settings={"layer_height": "0.1"}),
+    dict(overrides={"layer_height": "0.1"}),
+    dict(row={"layer_config_ranges": [{"min_z": 0, "max_z": 1, "values": {"layer_height": "0.1"}}]}),
+    dict(row={"layer_height_profile": {"points": 9, "min_height": 0.1, "max_height": 0.3}}),
+    dict(vertices=[[-5, -5, 0], [5, -5, 0], [5, 5, 200], [-5, 5, 0]]),
+])
+@pytest.mark.parametrize("tower", [True, False])
+def test_tower_has_room_for_the_plate(plugin_mod, change, tower):
+    """More filaments, thinner layers or a taller print make it larger, and a result found before is not offered again."""
+    reg = plugin_mod[1]
+    reg["settings"] = dict(enable_prime_tower=str(int(tower)), layer_height="0.2", filament_colour="#000;#fff;#f00")
+    reg["parts"] = [dict(type="part", filament=slot) for slot in (1, 2)]
+    cap, win, reg = solved(plugin_mod)
+    before = cap.active.session.project.bed()
+    win.close()
+    wait_closed(cap)
+    change = dict(change)
+    vertices = change.pop("vertices", SQUARE)
+    reg.update(change, settings={**reg["settings"], **change.get("settings", {})})
+    win, kinds = reopened(cap, reg, vertices)
+    after = cap.active.session.project.bed()
+    if tower:
+        assert after.prime_tower.area > before.prime_tower.area * 1.1 and "restore" not in kinds
+    else:
+        assert after == before and ("restore" in kinds) == ("settings" in change)      # the layer height does not matter
+    win.close()
+    wait_closed(cap)
+
+
 def test_painting_counts_and_helpers_do_not(plugin_mod):
     reg = plugin_mod[1]
     reg["settings"] = dict(enable_prime_tower="1")
@@ -918,8 +949,8 @@ def test_reserves_for_selected_and_fixed_objects(plugin_mod):
 def test_preview_spacing_overlap_margin_and_tower_without_running_solver(plugin_mod):
     pkg, reg = plugin_mod
     add_model(pkg, reg, 7, "clip", 8, 6, [(111, 97)])  # gap to square = 6
-    reg["settings"] = dict(enable_prime_tower="1", prime_tower_width="25")
-    add_model(pkg, reg, 9, "near tower", 5, 5, [(40, 210)])
+    reg["settings"] = dict(enable_prime_tower="1", prime_tower_width="25", wipe_tower_wall_type="rectangle")
+    add_model(pkg, reg, 9, "near tower", 5, 5, [(40, 205)])
     cap, win, reg = opened(plugin_mod)
     session = cap.active.session
     session.join()

@@ -19,7 +19,11 @@ from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
+from shapely.affinity import translate
 from shapely.geometry import Polygon
+
+from . import tower
+from .settings import first, truthy
 
 NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -147,8 +151,16 @@ class Scene:
         """The percentages in force on this plate, across and up."""
         return shrinkage(self.project_settings, self.filaments)
 
+    @cached_property
+    def height(self) -> float:
+        """The height of the tallest object that is printed."""
+        # Moving or turning an instance on the plate does not change its height.
+        poses = {(oid, item.transform[2, :3].tobytes()): i for oid, obj in self.objects.items()
+                 for i, item in enumerate(obj.items) if item.printable}
+        return max((float(np.ptp(self.world_mesh(oid, i)[0][:, 2])) for (oid, _), i in poses.items()), default=0.0)
+
     def bed(self) -> Bed | None:
-        return bed_from_config(self.project_settings)
+        return bed_from_config(self.project_settings, self.filaments, lambda: self.height)
 
     def world_mesh(self, oid: str, instance: int = 0, solid_only: bool = True):
         """Vertices (world coords) and triangles of one instance of an object."""
@@ -435,31 +447,24 @@ def _points_polygon(v) -> Polygon | None:
     return poly if poly.is_valid and poly.area > 0 else None
 
 
-def bed_from_config(cfg: dict | None) -> Bed | None:
+def bed_from_config(cfg: dict | None, filaments=(), height=lambda: 0.0) -> Bed | None:
+    """``height`` of the print is only asked for if there is a prime tower."""
     if not cfg:
         return None
     area = _points_polygon(cfg.get("printable_area"))
     if area is None:
         return None
     excl = [p for p in (_points_polygon(cfg.get("bed_exclude_area")),) if p is not None]
-    if _truthy(cfg.get("enable_wrapping_detection")):
+    if truthy(cfg.get("enable_wrapping_detection")):
         for key in ("wrapping_exclude_area", "head_wrap_detect_zone"):
             p = _points_polygon(cfg.get(key))
             if p is not None:
                 excl.append(p)
-    return Bed(area, excl, _prime_tower(cfg))
-
-
-def _first(v):
-    if isinstance(v, (list, tuple)):
-        return v[0] if v else None
-    if isinstance(v, str) and "," in v:
-        return v.split(",")[0]
-    return v
-
-
-def _truthy(v) -> bool:
-    return str(_first(v) if v is not None else "").strip().lower() in ("1", "true")
+    prime_tower = tower.outline(cfg, filaments, height()) if truthy(cfg.get("enable_prime_tower")) else None
+    if prime_tower is not None:     # Orca moves a tower that sticks out back onto the bed.
+        (a0, b0, a1, b1), (x0, y0, x1, y1) = area.bounds, prime_tower.bounds
+        prime_tower = translate(prime_tower, min(0, a1 - 1 - x1) + max(0, a0 + 1 - x0), min(0, b1 - 1 - y1) + max(0, b0 + 1 - y0))
+    return Bed(area, excl, prime_tower)
 
 
 def shrinkage(cfg: dict, filaments=()) -> tuple[float, float]:
@@ -485,37 +490,10 @@ def has_support(cfg: dict) -> bool:
     """Whether Orca prints support or a raft with these settings."""
     def layers(key):
         try:
-            return float(_first(cfg.get(key)))
+            return float(first(cfg.get(key)))
         except (TypeError, ValueError):
             return 0
-    return _truthy(cfg.get("enable_support")) or layers("enforce_support_layers") > 0 or layers("raft_layers") > 0
-
-
-def _prime_tower(cfg: dict) -> Polygon | None:
-    """Keep-out box of the prime (wipe) tower of plate 1.
-
-    Orca rejects plates whose objects overlap the tower position, even for
-    single-colour prints, so the box is a square of the tower width plus its
-    brim, anchored at (wipe_tower_x, wipe_tower_y).
-    """
-    if not _truthy(cfg.get("enable_prime_tower")):
-        return None
-    try:
-        x = float(_first(cfg.get("wipe_tower_x")))
-        y = float(_first(cfg.get("wipe_tower_y")))
-        w = float(_first(cfg.get("prime_tower_width")) or 35)
-        brim = float(_first(cfg.get("prime_tower_brim_width")) or 3)
-    except (TypeError, ValueError):
-        return None
-    brim = max(brim, 0.0) if brim >= 0 else 3.0   # -1 = auto
-    x0, y0, x1, y1 = x - brim, y - brim, x + w + brim, y + w + brim
-    area = _points_polygon(cfg.get("printable_area"))
-    if area is not None:   # Orca keeps the tower inside the plate: shift it back in
-        bx0, by0, bx1, by1 = area.bounds
-        dx = min(0.0, bx1 - x1) + max(0.0, bx0 - x0)
-        dy = min(0.0, by1 - y1) + max(0.0, by0 - y0)
-        x0, x1, y0, y1 = x0 + dx, x1 + dx, y0 + dy, y1 + dy
-    return Polygon([(x0, y0), (x1, y0), (x1, y1), (x0, y1)])
+    return truthy(cfg.get("enable_support")) or layers("enforce_support_layers") > 0 or layers("raft_layers") > 0
 
 
 def nested_path(path: str) -> str:

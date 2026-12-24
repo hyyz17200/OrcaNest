@@ -151,20 +151,33 @@ def test_undeclared_prefix_in_model_settings(star_a1, tmp_path):
     assert Project3MF(out).objects["2"].instance_count == 2
 
 
-def test_prime_tower_keepout_is_clamped_into_bed():
+def test_prime_tower_is_moved_back_onto_the_bed():
     from orcanest.project3mf import bed_from_config
     cfg = {"printable_area": ["0x0", "256x0", "256x256", "0x256"], "enable_prime_tower": "1",
-           "wipe_tower_x": ["165"], "wipe_tower_y": ["227.972"], "prime_tower_width": "35",
+           "wipe_tower_x": ["165"], "wipe_tower_y": ["250"], "prime_tower_width": "35", "wipe_tower_wall_type": "rectangle",
            "bed_exclude_area": ["0x0", "18x0", "18x28", "0x28"],
            "enable_wrapping_detection": "1", "wrapping_exclude_area": ["153x256", "216x256", "216x235", "153x235"]}
     bed = bed_from_config(cfg)
     x0, y0, x1, y1 = bed.prime_tower.bounds
-    assert (x0, x1) == (162, 203) and y1 == 256 and y1 - y0 == pytest.approx(41)
+    assert (165 - x0, x1 - 200) == pytest.approx((3.45, 3.45), abs=.01) and y1 == pytest.approx(255) and 10 < y1 - y0 < 28
     assert len(bed.exclude) == 2     # bed exclude area + wrapping zone (detection on)
     cfg["enable_prime_tower"] = "0"
     cfg["enable_wrapping_detection"] = "0"
     bed = bed_from_config(cfg)
     assert bed.prime_tower is None and len(bed.exclude) == 1
+
+
+def test_tower_follows_the_height_of_the_print(star_a1):
+    p = Project3MF(star_a1)
+    p.project_settings.update(enable_prime_tower="1", wipe_tower_x=["165"], wipe_tower_y=["160"])
+    tall, item = p.bed().prime_tower, p.objects["2"].items[0]
+    assert p.height == pytest.approx(float(np.ptp(p.world_mesh("2")[0][:, 2])))
+    del p.height
+    item.transform[2, :3] *= 30
+    assert p.bed().prime_tower.area > tall.area
+    del p.height
+    item.printable = False
+    assert p.bed().prime_tower and p.height == 0
 
 
 def test_tower_is_an_obstacle_unless_opted_out(star_a1):

@@ -16,15 +16,16 @@ from functools import cached_property
 
 import numpy as np
 
+from . import tower
 from .geometry import rotation_z
-from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, _truthy, has_support
+from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, has_support
+from .settings import truthy
 
 _FEATURES = ("outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
              "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id")
 _KEYS = (
     "printable_area", "bed_exclude_area", "enable_wrapping_detection",
     "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
-    "wipe_tower_x", "wipe_tower_y", "prime_tower_width", "prime_tower_brim_width",
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
     "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
     "filament_colour", "timelapse_type", *SHRINKAGE, *_FEATURES,
@@ -78,7 +79,8 @@ def inventory(host):
             for row in plate["objects"]:
                 obj = rows.setdefault(str(row["id"]), {
                     "index": row["index"], "parts": row["parts"], "instances": {},
-                    "filament": row.get("filament", 1), "ranges": row.get("layer_config_ranges", [])})
+                    "filament": row.get("filament", 1), "ranges": row.get("layer_config_ranges", []),
+                    "thinnest": (row.get("layer_height_profile") or {}).get("min_height")})     # variable layer height
                 for inst in row["instances"]:
                     obj["instances"][inst["index"]] = (plate["index"], inst)
         if "next_offset" not in listing:
@@ -164,7 +166,7 @@ def signature(host):
         (obj.id(), obj.printable,
          tuple((v.id(), v.is_model_part(), v.facets_count(), v.matrix().tobytes()) for v in obj.volumes()),
          tuple((i.id(), i.printable, i.matrix().tobytes()) for i in obj.instances()),
-         _overrides(obj, _KEYS))
+         _overrides(obj, (*_KEYS, "layer_height")))
         for obj in model.objects())
     return model.id(), config, objects, model.current_plate_index()
 
@@ -199,7 +201,9 @@ class LiveProject(Scene):
         if self.stamp[3] != plate.index:
             raise ValueError(_changed())
         self.plate = plate
-        self.project_settings = dict(self.stamp[1], print_sequence=plate.sequence)
+        bundle = host.preset_bundle()
+        self.project_settings = {key: value for key in tower.KEYS if (value := bundle.full_config_value(key)) is not None}
+        self.project_settings.update(self.stamp[1], print_sequence=plate.sequence)
         if plate.tower is not None:
             self.project_settings["wipe_tower_x"], self.project_settings["wipe_tower_y"] = plate.tower
         else:
@@ -214,6 +218,7 @@ class LiveProject(Scene):
         self.supported = {}   # objects printed with support or raft: their fingerprints
         self.rows = rows
         self.filaments = set(plate.changes)
+        layers = []
         presets = None
         for index, obj in enumerate(host.model().objects()):
             oid = str(obj.id())
@@ -239,6 +244,8 @@ class LiveProject(Scene):
                 parts = (_overrides(v, _FEATURES) for v in volumes if v.is_model_part() or v.is_modifier())
                 self.filaments.update(assigned_filaments(row, self.project_settings, overrides, parts))
                 self.object_settings[oid] = {**self.project_settings, **overrides}
+                layers += [self.object_settings[oid].get("layer_height"), row["thinnest"],
+                           *(layer["values"].get("layer_height") for layer in row["ranges"])]
             for volume in volumes:
                 if not volume.is_model_part():
                     continue
@@ -267,6 +274,8 @@ class LiveProject(Scene):
         if colours:
             maximum = len(colours.split(";"))
             self.filaments = {slot for slot in self.filaments if 1 <= slot <= maximum}
+        # The purge of a filament change needs the most room in the thinnest layer.
+        self.project_settings["layer_height"] = min((float(h) for h in layers if h), default=None)
         bed = self.bed()
         self.avoid_prime_tower = len(self.filaments) > 1 and bed is not None and bed.prime_tower is not None
         self._unshared = object()
@@ -276,6 +285,7 @@ class LiveProject(Scene):
         # The signature holds mesh IDs and sizes only. The user may have edited
         # a mesh in place since, so compare the vertices too.
         return ((self.stamp, self.plate, self.rows, self.supported) == (other.stamp, other.plate, other.rows, other.supported)
+                and self.bed() == other.bed()
                 and None not in self.supported.values()
                 and self.meshes.keys() == other.meshes.keys()
                 and all(np.array_equal(a, b) for key in self.meshes
@@ -291,9 +301,9 @@ class LiveProject(Scene):
     def tower_layers(self) -> bool:
         """With a prime tower, Orca prints support in the same layers as the object."""
         settings = self.project_settings
-        return _truthy(settings.get("enable_prime_tower")) and (
+        return truthy(settings.get("enable_prime_tower")) and (
             len(self.filaments) > 1 and self.plate.sequence != "by object"
-            or _truthy(settings.get("enable_wrapping_detection")) or _truthy(settings.get("timelapse_type")))
+            or truthy(settings.get("enable_wrapping_detection")) or truthy(settings.get("timelapse_type")))
 
     def outline_key(self, pose) -> tuple:
         """Two poses with the same key have the same support, in this window or in a later one."""
