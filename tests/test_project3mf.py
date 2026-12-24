@@ -161,10 +161,11 @@ def test_prime_tower_is_moved_back_onto_the_bed():
     x0, y0, x1, y1 = bed.prime_tower.bounds
     assert (165 - x0, x1 - 200) == pytest.approx((3.45, 3.45), abs=.01) and y1 == pytest.approx(255) and 10 < y1 - y0 < 28
     assert len(bed.exclude) == 2     # bed exclude area + wrapping zone (detection on)
+    assert bed.hull_free is bed.exclude[1] and bed.hull_free.equals(box(153, 235, 216, 256))
     cfg["enable_prime_tower"] = "0"
     cfg["enable_wrapping_detection"] = "0"
     bed = bed_from_config(cfg)
-    assert bed.prime_tower is None and len(bed.exclude) == 1
+    assert bed.prime_tower is None and len(bed.exclude) == 1 and bed.hull_free is None
 
 
 def test_tower_follows_the_height_of_the_print(star_a1):

@@ -17,7 +17,7 @@ TOL = 1e-3  # mm
 
 @dataclass
 class Violation:
-    kind: str          # "bed", "overlap", "spacing", "obstacle"
+    kind: str          # "bed", "overlap", "spacing", "obstacle", "hull"
     items: tuple[int, ...]
     value: float
     obstacle: int | None = None
@@ -40,7 +40,8 @@ Part = BaseGeometry | geo.Footprint
 
 def check(part: Part | tuple[Part, ...], placements: list[Placement], bed: Polygon,
           spacing: float, margin: float, obstacles: list[BaseGeometry] | None = None, *,
-          clearances: tuple[float, ...] = (), obstacle_clearances: tuple[float, ...] = ()) -> Report:
+          clearances: tuple[float, ...] = (), obstacle_clearances: tuple[float, ...] = (),
+          hull_free: Polygon | None = None) -> Report:
     parts = part if isinstance(part, tuple) else (part,)
 
     def outline(p):
@@ -49,7 +50,18 @@ def check(part: Part | tuple[Part, ...], placements: list[Placement], bed: Polyg
 
     shapes = [geo.place(outline(p), p.angle, p.x, p.y) for p in placements]
     extras = [clearances[p.part] if clearances else 0.0 for p in placements]
-    return check_shapes(shapes, extras, bed, spacing, margin, obstacles, obstacle_clearances)
+    report = check_shapes(shapes, extras, bed, spacing, margin, obstacles, obstacle_clearances)
+    if hull_free is not None:
+        models = [shape.exact if isinstance(shape, geo.Footprint) else shape for shape in parts]
+        report.violations += check_hulls([geo.place(models[p.part], p.angle, p.x, p.y) for p in placements], hull_free)
+    return report
+
+
+def check_hulls(models: list[BaseGeometry], zone: Polygon) -> list[Violation]:
+    """Models that are clear of the zone while their convex hull is not. Support does not count here."""
+    def inside(shape):
+        return shape.intersection(zone).area > 1e-9
+    return [Violation("hull", (i,), 0.0) for i, model in enumerate(models) if inside(model.convex_hull) and not inside(model)]
 
 
 def check_shapes(shapes: list[BaseGeometry], extras: list[float], bed: Polygon,
@@ -106,14 +118,12 @@ def check_shapes(shapes: list[BaseGeometry], extras: list[float], bed: Polygon,
 
 def legalize(part: Part | tuple[Part, ...], placements: list[Placement], bed: Polygon, spacing: float,
              margin: float, obstacles: list[BaseGeometry] | None = None,
-             quantities: tuple[int, ...] = (1,), *, clearances: tuple[float, ...] = (),
-             obstacle_clearances: tuple[float, ...] = ()) -> tuple[list[Placement], Report]:
+             quantities: tuple[int, ...] = (1,), **rules) -> tuple[list[Placement], Report]:
     """Drop the fewest offending copies until the layout is fully legal."""
     placements = list(placements)
 
     def verify(items):
-        return check(part, items, bed, spacing, margin, obstacles,
-                     clearances=clearances, obstacle_clearances=obstacle_clearances)
+        return check(part, items, bed, spacing, margin, obstacles, **rules)
 
     while True:
         rep = verify(placements)

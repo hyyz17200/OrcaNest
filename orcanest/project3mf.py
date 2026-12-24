@@ -124,6 +124,7 @@ class Bed:
     prime_tower: Polygon | None = None   # avoided unless the user opts out
     plate: Polygon | None = None         # the whole plate, of which the nozzles in use may miss a part
     shared: Polygon | None = None        # what every nozzle reaches, if parts beyond it decide on the nozzle
+    hull_free: Polygon | None = None     # the excluded area that Orca keeps free of convex hulls as well
 
     def __post_init__(self):
         if self.plate is None:
@@ -441,18 +442,15 @@ def bed_from_config(cfg: dict | None, filaments=(), height=lambda: 0.0) -> Bed |
     area = polygon(cfg.get("printable_area"))
     if area is None:
         return None
-    excl = [p for p in (polygon(cfg.get("bed_exclude_area")),) if p is not None]
-    if truthy(cfg.get("enable_wrapping_detection")):
-        for key in ("wrapping_exclude_area", "head_wrap_detect_zone"):
-            p = polygon(cfg.get(key))
-            if p is not None:
-                excl.append(p)
+    clumping, detection = truthy(cfg.get("enable_wrapping_detection")), polygon(cfg.get("wrapping_exclude_area"))
+    zones = [polygon(cfg.get("bed_exclude_area")), *([detection, polygon(cfg.get("head_wrap_detect_zone"))] if clumping else [])]
+    excl = [zone for zone in zones if zone is not None]
     prime_tower = tower.outline(cfg, filaments, height()) if truthy(cfg.get("enable_prime_tower")) else None
     if prime_tower is not None:     # Orca moves a tower that sticks out back onto the bed.
         (a0, b0, a1, b1), (x0, y0, x1, y1) = area.bounds, prime_tower.bounds
         prime_tower = translate(prime_tower, min(0, a1 - 1 - x1) + max(0, a0 + 1 - x0), min(0, b1 - 1 - y1) + max(0, b0 + 1 - y0))
     shape, shared = nozzles.reach(area, cfg, filaments)
-    return Bed(shape, excl, prime_tower, area, shared)
+    return Bed(shape, excl, prime_tower, area, shared, detection if clumping else None)
 
 
 def shrinkage(cfg: dict, filaments=()) -> tuple[float, float]:

@@ -224,6 +224,21 @@ def test_full_plate_is_centred_without_another_search():
     assert not any("Pulling" in line for line in log)
 
 
+def test_convex_hulls_stay_out_of_the_clumping_area():
+    """Orca refuses them there, while other excluded areas are for the parts themselves."""
+    zone, bed = box(60, 80, 100, 100), box(0, 0, 160, 100)
+    near = [Placement(0, 48, 68), Placement(90, 145, 50)]       # one leg on each side of its corner, and one far away
+    fp = geo.simplify_footprint(ANGLE, ANGLE.area, angles=(0, 90), outlines={a: ANGLE.buffer(1) for a in (0, 90)})
+    assert validator.check(fp, near, bed, 0, 1, [zone]).ok
+    report = validator.check(fp, near, bed, 0, 1, [zone], hull_free=zone)
+    assert [(v.kind, v.items) for v in report.violations] == [("hull", (0,))]
+    assert validator.legalize(fp, near, bed, 0, 1, [zone], hull_free=zone)[0] == near[1:]
+    shapes = [geo.place(ANGLE, p.angle, p.x, p.y) for p in near]
+    marks, count, _ = pipeline._conflict_marks(shapes, [0, 0], Bed(bed, [zone], hull_free=zone), [zone], 0, 1)
+    assert count == 1 and "<path" in marks
+    assert pipeline._conflict_marks(shapes, [0, 0], Bed(bed, [zone]), [zone], 0, 1)[1] == 0
+
+
 def test_group_moves_only_as_far_as_the_obstacles_allow():
     tower = box(80, 80, 120, 120)
     res, shapes, _ = solve(ANGLE, box(0, 0, 200, 200), NestParams(max_count=4, spacing=2, margin=3, time_limit=3), [tower])

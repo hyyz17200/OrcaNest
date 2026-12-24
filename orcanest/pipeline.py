@@ -252,7 +252,8 @@ def run(job: Job, params: NestParams,
         groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.ways[:2]]
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
-    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances)
+    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances,
+                 hull_free=job.bed.hull_free)
     placements, report = validator.legalize(
         job.footprints, res.placements, job.bed.shape,
         params.spacing, params.margin, job.obstacles, job.quantities, **rules)
@@ -349,10 +350,12 @@ def original_preview(projections: Projections, cancel: threading.Event) -> str:
     return "".join(parts) + '<g id="conflicts"/></svg>'
 
 
-def _conflict_marks(shapes, extras, bed, obstacles, spacing, margin):
+def _conflict_marks(shapes, extras, bed: Bed, obstacles, spacing, margin, models=None):
     """Highlight overlapping reserves, or the short gap if they don't touch."""
     limit = 150
-    report = validator.check_shapes(shapes, extras, bed, spacing, margin, obstacles, preview_limit=limit + 1)
+    report = validator.check_shapes(shapes, extras, bed.plate, spacing, margin, obstacles, preview_limit=limit + 1)
+    if bed.hull_free is not None:
+        report.violations += validator.check_hulls(models or shapes, bed.hull_free)
     marks = []
     grown = {}
 
@@ -364,8 +367,11 @@ def _conflict_marks(shapes, extras, bed, obstacles, spacing, margin):
     for violation in report.violations[:limit]:
         i = violation.items[0]
         if violation.kind == "bed":
-            other = bed.exterior
-            overlap = reserved(i).difference(bed)
+            other = bed.plate.exterior
+            overlap = reserved(i).difference(bed.plate)
+        elif violation.kind == "hull":
+            other = bed.hull_free
+            overlap = (models or shapes)[i].convex_hull.intersection(other)
         elif violation.kind == "obstacle":
             other = obstacles[violation.obstacle]
             overlap = reserved(i).intersection(other)
@@ -393,7 +399,7 @@ def inspect_plate(projections: Projections, extras: dict[str, float], spacing: f
             if item.printable:
                 shapes.append(projections.world(oid, i))
                 radii.append(extras.get(oid, 0.0))
-    svg, count, more = _conflict_marks(shapes, radii, bed.plate, bed_obstacles(bed, avoid_tower),
+    svg, count, more = _conflict_marks(shapes, radii, bed, bed_obstacles(bed, avoid_tower),
                                        spacing, margin)
     return {"svg": svg, "count": count, "more": more}
 
@@ -409,7 +415,8 @@ def preview_template(job: Job, params: NestParams) -> str:
     parts = _job_preview(job, params.margin, 480)
     if len(job.obstacles) > fixed_start:
         marks, count, _ = _conflict_marks(job.obstacles[fixed_start:], job.obstacle_clearances[fixed_start:],
-                                          job.bed.plate, job.obstacles[:fixed_start], params.spacing, params.margin)
+                                          job.bed, job.obstacles[:fixed_start], params.spacing, params.margin,
+                                          [job.fixed_models.get(i, o) for i, o in enumerate(job.obstacles)][fixed_start:])
         if count:
             parts.append(f'<g id="fixed-conflicts">{marks}</g>')
     parts.append('<defs>')
