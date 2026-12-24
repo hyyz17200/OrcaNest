@@ -31,6 +31,8 @@ Optimize again after changing parts or settings. If you close the window without
 
 **Rotate** offers Free, 45° steps, 90° steps, 0° / 180° and Off. Supports change with the angle, and each direction has to be sliced on its own. Parts with supports therefore only turn in multiples of 90°. To keep them as they are, tick **Do not rotate parts with support** under **Advanced**. To place a long part diagonally, turn it by 45° in Orca before you open OrcaNest.
 
+**Skirt.** Orca does not print a plate whose skirt leaves the bed. If the margin is too small for the skirt and for outer brims, which lie inside it, OrcaNest uses a larger margin and says so below the result.
+
 **Small batches.** When a limit leaves room on the plate, OrcaNest takes about 5 s more to pull the parts together in the middle of the bed. A full plate is centred as a whole. If a fixed part, the prime tower or an excluded area is in the way, the parts stop as close to the middle as they can.
 
 ### Window

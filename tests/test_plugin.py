@@ -864,6 +864,25 @@ def test_fixed_part_beyond_the_main_nozzle(plugin_mod):
     wait_closed(cap)
 
 
+def test_margin_grows_with_the_skirt(plugin_mod):
+    pkg, reg = plugin_mod
+    reg["settings"] = dict(skirt_loops="2", skirt_distance="3", skirt_height="1", initial_layer_line_width="0.5")
+    add_model(pkg, reg, 7, "near the edge", 8, 6, [(3.5, 97)])
+    cap, win, reg = solved(plugin_mod)
+    note, session = "边距按 4 mm 计算，否则裙边会超出热床", cap.active.session
+    assert _wait(win, "result")["cap"] == note and note in [m["line"] for m in win.posted if m["type"] == "log"]
+    limit = _wait(win, "preview")["svg"].split('fill="none"')[0].rsplit('d="', 1)[1]       # the dashed line
+    assert session.result.params.margin == 4 and "252" in limit and "253" not in limit
+    win.kw["on_message"](dict(type="inspect", revision=1, params={"margin": 3}))
+    assert _wait(win, "inspection")["count"] == 1
+    win.posted.clear()
+    win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"max_count": 2, "time_limit": 1, "margin": 5}})
+    session.join()
+    assert _wait(win, "result")["cap"] == "" and session.result.params.margin == 5
+    win.close()
+    wait_closed(cap)
+
+
 def test_painting_counts_and_helpers_do_not(plugin_mod):
     reg = plugin_mod[1]
     reg["settings"] = dict(enable_prime_tower="1")

@@ -16,7 +16,7 @@ from functools import cached_property
 
 import numpy as np
 
-from . import nozzles, tower
+from . import clearance, nozzles, tower
 from .geometry import rotation_z
 from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, has_support
 from .settings import polygon, truthy
@@ -28,7 +28,7 @@ _KEYS = (
     "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
     "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
-    "filament_colour", "timelapse_type", *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
+    "filament_colour", "timelapse_type", *clearance.SKIRT, *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
 )
 
 

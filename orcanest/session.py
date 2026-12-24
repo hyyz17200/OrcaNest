@@ -109,7 +109,7 @@ class Session:
         self._inspect_lock = threading.Lock()
         self._inspecting = False
         self._next_inspection = None
-        self.notes = []         # about support that does not fit on the bed
+        self.notes = []         # shown below the result
 
     # -------------------------------------------------------------- plumbing
     @property
@@ -236,7 +236,8 @@ class Session:
                 extras = clearance.parse(params.get("clearances", {}), self.project.objects)
                 data = pipeline.inspect_plate(self.projections, extras,
                                               _num(params, "spacing", 2, 0, 50),
-                                              _num(params, "margin", 3, 0, 50),
+                                              max(_num(params, "margin", 3, 0, 50),
+                                                  clearance.skirt_reach(self.project.project_settings)),
                                               params.get("avoid_prime_tower", self.project.avoid_prime_tower))
             except Exception as exc:
                 traceback.print_exc()
@@ -253,6 +254,7 @@ class Session:
         extras = clearance.parse(params.get("clearances", {}), self.project.objects)
         # JS sorts numeric object keys. Use the same order as the displayed rows.
         recipe = {oid: recipe[oid] for oid in self.project.objects if oid in recipe}
+        p.margin = clearance.margin(self.project, recipe, extras, p.margin)
         limit = min(self.project.capacity(oid) // q for oid, q in recipe.items())
         if not limit:
             raise ValueError(tr("Orca allows up to 1000 instances per object.", "实例数量超出 Orca 每个模型 1000 个的上限"))
@@ -331,6 +333,9 @@ class Session:
         while len(self.outlines) > 1000:
             self.outlines.pop(next(iter(self.outlines)))
         self.notes = self._clipped(recipe, outlines)
+        if params.margin > (chosen := parse_params(self.request[1]).margin):
+            self.notes.append(tr(f"Margin {params.margin:g} mm instead of {chosen:g} mm, to keep the skirt on the bed.",
+                                 f"边距按 {params.margin:g} mm 计算，否则裙边会超出热床"))
         job = pipeline.prepare(self.project, recipe, avoid_prime_tower=avoid_tower, projections=self.projections,
                                clearances=extras, angles=angles, outlines=outlines)
         self._post_template(job, params)

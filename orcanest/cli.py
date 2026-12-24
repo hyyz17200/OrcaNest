@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from . import pipeline
+from . import clearance, pipeline
 from .nesting import NestParams
 from .project3mf import Project3MF
 
@@ -44,7 +44,10 @@ def main(argv=None) -> int:
     print(f"object {oid} '{proj.objects[oid].name}': footprint {w:.1f} x {h:.1f} mm, "
           f"area {job.footprint.area:.1f} mm2, bed {job.bed.size[0]:.0f} x {job.bed.size[1]:.0f} mm, "
           f"obstacles {len(job.obstacles)}")
-    params = NestParams(a.max, a.spacing, a.margin, a.time, a.rotation_step)
+    margin = clearance.margin(proj, [oid], {}, a.margin)
+    if margin > a.margin:
+        print(f"margin {margin:g} mm instead of {a.margin:g} mm, to keep the skirt on the bed")
+    params = NestParams(a.max, a.spacing, margin, a.time, a.rotation_step)
 
     def progress(n, t, how):
         print(f"  {t:6.1f}s  best = {n}  ({how})", flush=True)

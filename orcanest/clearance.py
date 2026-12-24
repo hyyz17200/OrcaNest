@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from collections import Counter
 
 import numpy as np
 
 from .i18n import tr
+from .settings import first, numbers, truthy
 
 MAX_CLEARANCE = 50.0
+SKIRT = ("skirt_loops", "skirt_distance", "skirt_height", "draft_shield", "initial_layer_line_width", "line_width",
+         "nozzle_diameter", "belt_printer")
 
 
 def parse(values, objects) -> dict[str, float]:
@@ -37,6 +41,32 @@ def brim_estimate(settings: dict) -> float | None:
     if width > 0 and gap >= 0 and width + gap <= MAX_CLEARANCE:
         return round(width + gap, 6)
     return None
+
+
+def skirt_reach(settings: dict) -> float:
+    """How far the skirt goes beyond the parts and their brims."""
+    def number(key):
+        return numbers(settings.get(key), 0.0)[0]
+
+    def width(key):     # in millimetres, or as a share of the nozzle
+        return number(key) * (nozzle / 100 if "%" in str(settings.get(key)) else 1)
+
+    nozzle = max(numbers(settings.get("nozzle_diameter"), 0.4))
+    printed = number("skirt_height") > 0 or first(settings.get("draft_shield")) == "enabled"
+    if number("skirt_loops") < 1 or not printed or truthy(settings.get("belt_printer")):
+        return 0.0
+    line = width("initial_layer_line_width") or width("line_width") or 1.125 * nozzle
+    return math.ceil(round((number("skirt_distance") + number("skirt_loops") * line) * 10, 6)) / 10
+
+
+def margin(project, recipe, extras: dict[str, float], chosen: float) -> float:
+    """The chosen margin, or what the skirt needs. Orca refuses a layout whose skirt leaves the bed."""
+    reach = skirt_reach(project.project_settings)
+    if not reach:
+        return chosen
+    settings = getattr(project, "object_settings", {})
+    brims = [(brim_estimate(settings.get(oid, project.project_settings)) or 0.0) - extras.get(oid, 0.0) for oid in recipe]
+    return max(chosen, reach + max(0.0, max(brims)))
 
 
 def _identity(project, obj) -> str:

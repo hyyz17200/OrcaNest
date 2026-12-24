@@ -1,4 +1,5 @@
 import math
+from types import SimpleNamespace as NS
 
 import pytest
 from shapely.geometry import Point, box
@@ -19,6 +20,32 @@ def test_estimate_only_explicit_outer_brim(kind, expected):
 @pytest.mark.parametrize("width,gap", [(0, 1), (-1, 0), (5, -1), ("auto", 1), (5, "NaN"), (50, .1)])
 def test_estimate_ignores_unusable_dimensions(width, gap):
     assert clearance.brim_estimate(dict(brim_type="outer_only", brim_width=width, brim_object_gap=gap)) is None
+
+
+SKIRT = dict(skirt_loops="2", skirt_distance="3", skirt_height="1", initial_layer_line_width="0.5", line_width="0.42",
+             nozzle_diameter="0.4", draft_shield="disabled", belt_printer="0")
+
+
+@pytest.mark.parametrize("change, reach", [
+    ({}, 4), ({"skirt_distance": "2.1"}, 3.1), ({"skirt_loops": ["1"], "skirt_distance": ["2"]}, 2.5),
+    ({"skirt_loops": "0"}, 0), ({"skirt_loops": "0", "draft_shield": "enabled"}, 0), ({"skirt_loops": None}, 0),
+    ({"skirt_height": "0"}, 0), ({"skirt_height": "0", "draft_shield": "enabled"}, 4), ({"belt_printer": "1"}, 0),
+    ({"initial_layer_line_width": "125%"}, 4), ({"initial_layer_line_width": "150%", "nozzle_diameter": "0.4,0.8"}, 5.4),
+    ({"initial_layer_line_width": "0"}, 3.9), ({"initial_layer_line_width": "0", "line_width": "0"}, 3.9),
+])
+def test_reach_of_the_skirt(change, reach):
+    assert clearance.skirt_reach({**SKIRT, **change}) == reach
+
+
+def test_margin_has_room_for_the_skirt_around_the_brims():
+    brim = {**SKIRT, "brim_type": "outer_only", "brim_width": "5", "brim_object_gap": "0.1"}
+    project = NS(project_settings=SKIRT, object_settings={"1": brim, "2": SKIRT})
+    assert clearance.margin(project, {"2": 1}, {}, 3) == 4
+    assert clearance.margin(project, {"1": 1, "2": 1}, {}, 3) == pytest.approx(9.1)
+    assert clearance.margin(project, {"1": 1, "2": 1}, {"1": 5.1}, 3) == 4      # the brim already has its room
+    assert clearance.margin(project, {"1": 1}, {}, 12) == 12
+    assert clearance.margin(NS(project_settings=brim), ["1"], {}, 3) == pytest.approx(9.1)
+    assert clearance.margin(NS(project_settings={**brim, "skirt_loops": "0"}), ["1"], {}, 3) == 3
 
 
 def test_true_outline_and_holes_keep_their_origin():
