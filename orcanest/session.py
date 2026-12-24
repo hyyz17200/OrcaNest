@@ -350,6 +350,9 @@ class Session:
                 name, whole = self.project.objects[oid].name, max(g.area for g in fp.outlines.values())
                 log(tr(f"Support · {name} · Projection {fp.exact.area:.0f} mm², with support up to {whole:.0f} mm²",
                        f"支撑 · {name} · 投影 {fp.exact.area:.0f} mm²，含支撑最大 {whole:.0f} mm²"))
+        if job.bed.shape != job.bed.plate:
+            x0, y0, x1, y1 = job.bed.shape.bounds
+            log(tr(f"Nozzle reach · X {x0:g} to {x1:g}, Y {y0:g} to {y1:g} mm", f"喷嘴可达范围 · X {x0:g}–{x1:g}，Y {y0:g}–{y1:g} mm"))
         for note in self.notes:
             log(note)
         log(f"OrcaNest {__version__} · " + tr(f"Per set {' + '.join(map(str, job.quantities))} · Longest search {params.time_limit:g} s",
@@ -364,7 +367,7 @@ class Session:
         self._post_result(res)
         status = tr("Stopped", "已停止") if self._cancel.is_set() else tr("Done", "已完成")
         quantity = self._amount(res)
-        if note := self._cap_note(res):
+        for note in filter(None, (self._nozzle_note(res), self._cap_note(res))):
             log(note)
         log(tr(f"{status} · Validated {quantity} · {res.elapsed:.1f} s", f"{status} · 校验后 {quantity} · 用时 {res.elapsed:.1f} 秒"))
         self.post({"type": "status", "state": "idle",
@@ -381,6 +384,13 @@ class Session:
         if sum(res.job.quantities) > 1:
             quantity = count_text(res.sets, sets=True) + tr(" · ", "，共 ") + quantity
         return quantity
+
+    @staticmethod
+    def _nozzle_note(res) -> str:
+        """Say so when the layout takes the choice of the nozzle away from Orca."""
+        side = pipeline.only_nozzle(res)
+        return side and tr(f"Only the {side} nozzle reaches all parts of this layout.",
+                           f"只有{'左' if side == 'left' else '右'}喷嘴能打到全部零件")
 
     def _cap_note(self, res) -> str:
         """Say so when Orca's limit, not the plate or the user's own limit, ended the search."""
@@ -401,7 +411,7 @@ class Session:
         r = res.report
         self.post({"type": "result", "count": res.count, "sets": res.sets, "solver_count": res.solver_count,
                    "elapsed": round(res.elapsed, 1), "valid": r.ok,
-                   "cap": "\n".join(filter(None, [*self.notes, self._cap_note(res)])),
+                   "cap": "\n".join(filter(None, [*self.notes, self._nozzle_note(res), self._cap_note(res)])),
                    "min_gap": None if r.min_gap == float("inf") else round(r.min_gap, 3),
                    "min_edge": None if r.min_edge == float("inf") else round(r.min_edge, 3),
                    "poses": self._poses(res.placements)})

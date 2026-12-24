@@ -22,7 +22,7 @@ import numpy as np
 from shapely.affinity import translate
 from shapely.geometry import Polygon
 
-from . import tower
+from . import nozzles, tower
 from .settings import first, polygon, truthy
 
 NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
@@ -119,13 +119,19 @@ class ObjectInfo:
 
 @dataclass
 class Bed:
-    shape: Polygon                       # printable area (plate 1, world coords)
+    shape: Polygon                       # where parts may lie (plate 1, world coords)
     exclude: list[Polygon] = field(default_factory=list)   # always avoided
     prime_tower: Polygon | None = None   # avoided unless the user opts out
+    plate: Polygon | None = None         # the whole plate, of which the nozzles in use may miss a part
+    shared: Polygon | None = None        # what every nozzle reaches, if parts beyond it decide on the nozzle
+
+    def __post_init__(self):
+        if self.plate is None:
+            self.plate = self.shape
 
     @property
     def size(self) -> tuple[float, float]:
-        x0, y0, x1, y1 = self.shape.bounds
+        x0, y0, x1, y1 = self.plate.bounds
         return x1 - x0, y1 - y0
 
 
@@ -445,7 +451,8 @@ def bed_from_config(cfg: dict | None, filaments=(), height=lambda: 0.0) -> Bed |
     if prime_tower is not None:     # Orca moves a tower that sticks out back onto the bed.
         (a0, b0, a1, b1), (x0, y0, x1, y1) = area.bounds, prime_tower.bounds
         prime_tower = translate(prime_tower, min(0, a1 - 1 - x1) + max(0, a0 + 1 - x0), min(0, b1 - 1 - y1) + max(0, b0 + 1 - y0))
-    return Bed(area, excl, prime_tower)
+    shape, shared = nozzles.reach(area, cfg, filaments)
+    return Bed(shape, excl, prime_tower, area, shared)
 
 
 def shrinkage(cfg: dict, filaments=()) -> tuple[float, float]:

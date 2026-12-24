@@ -11,12 +11,12 @@ import re
 import sys
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 
 import numpy as np
 
-from . import tower
+from . import nozzles, tower
 from .geometry import rotation_z
 from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, has_support
 from .settings import polygon, truthy
@@ -28,7 +28,7 @@ _KEYS = (
     "wrapping_exclude_area", "head_wrap_detect_zone", "enable_prime_tower",
     "print_sequence", "enable_support", "brim_type", "brim_width", "brim_object_gap",
     "raft_layers", "enforce_support_layers", "support_filament", "support_interface_filament", "brim_filament_id",
-    "filament_colour", "timelapse_type", *SHRINKAGE, *_FEATURES,
+    "filament_colour", "timelapse_type", *nozzles.KEYS, *SHRINKAGE, *_FEATURES,
 )
 
 
@@ -96,6 +96,9 @@ class Plate:
     tower: tuple[float, float] | None
     sequence: str
     changes: tuple[int, ...] = ()
+    # How the filaments are shared out between nozzles. A layout depends on it only through the bed.
+    grouping: str = field(default="", compare=False)
+    nozzles: tuple[int, ...] = field(default=(), compare=False)     # of every slot, counted from 1
 
     @property
     def label(self):
@@ -118,7 +121,8 @@ def current_plate(host):
     changes = tuple(item["filament"] for item in active.get("layer_gcode", [])
                     if item["type"] == "change_filament" and item.get("filament"))
     return Plate(active["index"], active["name"], (x - x0, y - y0),
-                 tuple(tower) if tower else None, active["print_sequence"], changes)
+                 tuple(tower) if tower else None, active["print_sequence"], changes,
+                 active.get("filament_map_mode") or "", tuple(active.get("filament_map") or ()))
 
 
 def _slot(value):
@@ -203,7 +207,8 @@ class LiveProject(Scene):
         self.plate = plate
         bundle = host.preset_bundle()
         self.project_settings = {key: value for key in tower.KEYS if (value := bundle.full_config_value(key)) is not None}
-        self.project_settings.update(self.stamp[1], print_sequence=plate.sequence)
+        self.project_settings.update(self.stamp[1], print_sequence=plate.sequence,
+                                     filament_map_mode=plate.grouping, filament_map=plate.nozzles)
         if plate.tower is not None:
             self.project_settings["wipe_tower_x"], self.project_settings["wipe_tower_y"] = plate.tower
         else:

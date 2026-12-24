@@ -115,7 +115,7 @@ def _fake_orca():
         if name == "plate_list":
             return {"items": [dict(index=i, name="", current=i == reg["current"], locked=reg["locked"],
                                    origin=reg["origin"] if i else reg["first_origin"], print_sequence=reg.get("sequence", "by layer"),
-                                   wipe_tower=[10 + i*50, 200]) for i in range(3)]}
+                                   wipe_tower=[10 + i*50, 200], **reg.get("grouping", {})) for i in range(3)]}
         if name == "view_set":
             assert not reg["windows"][-1].open and args == {"tab": "prepare"}
             return args
@@ -806,6 +806,60 @@ def test_tower_has_room_for_the_plate(plugin_mod, change, tower):
         assert after.prime_tower.area > before.prime_tower.area * 1.1 and "restore" not in kinds
     else:
         assert after == before and ("restore" in kinds) == ("settings" in change)      # the layer height does not matter
+    win.close()
+    wait_closed(cap)
+
+
+TWO_NOZZLES = {"printable_area": "0x0,70x0,70x42,0x42", "master_extruder_id": "2",
+               "extruder_printable_area": "0x0,58x0,58x42,0x42#12x0,70x0,70x42,12x42"}
+AUTOMATIC = dict(filament_map_mode="Auto For Flush", filament_map=[1])
+
+
+@pytest.mark.parametrize("grouping, x, note", [
+    (AUTOMATIC, (15, 61), "只有右喷嘴能打到全部零件"),
+    (dict(filament_map_mode="Manual", filament_map=[1]), (9, 55), ""),
+])
+def test_parts_lie_where_the_nozzle_reaches(plugin_mod, grouping, x, note):
+    reg = plugin_mod[1]
+    reg.update(settings=TWO_NOZZLES, grouping=grouping)
+    cap, win, reg = solved(plugin_mod)      # four columns, too wide for the area that both nozzles reach
+    loaded = _wait(win, "loaded")
+    assert loaded["bed"]["w"] == 70 and loaded["svg"].count("stroke-dasharray") == 1
+    shapes = [box(px - 5, py - 5, px + 5, py + 5).bounds for px, py, *_ in _wait(win, "result")["poses"]]
+    assert (min(s[0] for s in shapes), max(s[2] for s in shapes)) == pytest.approx(x, abs=.1)
+    assert _wait(win, "result")["cap"] == note
+    log = [m["line"] for m in win.posted if m["type"] == "log"]
+    assert (note in log) == bool(note) and any("喷嘴可达范围" in line for line in log)
+    # Another grouping does not make the layout stale, as long as the area stays the same.
+    before, kinds = cap.active.session.project, {}
+    win.close()
+    wait_closed(cap)
+    for change in dict(filament_map=grouping["filament_map"] + [2]), dict(filament_map_mode="Manual", filament_map=[1, 2]):
+        reg["grouping"] = {**grouping, **change}
+        win, kinds = reopened(cap, reg)
+        same = cap.active.session.project is before
+        assert same == ("restore" in kinds) == (change.get("filament_map_mode") in (None, grouping["filament_map_mode"]))
+        win.close()
+        wait_closed(cap)
+
+
+def test_fixed_part_beyond_the_main_nozzle(plugin_mod):
+    """Orca prints one filament with one nozzle. The left one has to print this part, so all others stay in its reach."""
+    pkg, reg = plugin_mod
+    reg.update(settings=TWO_NOZZLES, grouping=AUTOMATIC)
+    add_model(pkg, reg, 92, "fixed", 4, 30, [(4, 5)])
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    params = {"max_count": 12, "time_limit": 2, "spacing": 1, "margin": 2}
+    win.kw["on_message"](dict(type="inspect", revision=1, params=params))
+    assert _wait(win, "inspection")["svg"].count("<path") == 1      # the other part, off the plate. This one is fine
+    win.kw["on_message"](dict(type="start", recipe={"42": 1}, params=params))
+    session.join()
+    result = _wait(win, "result")
+    assert result["valid"] and result["count"] == 9 and result["cap"] == ""
+    assert all(14 + 5 <= x <= 56 - 5 for x, *_ in result["poses"])
+    assert session.result.job.obstacles[0].bounds == pytest.approx((4, 5, 8, 35))
     win.close()
     wait_closed(cap)
 

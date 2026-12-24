@@ -107,7 +107,7 @@ def resolve_bed(project: Scene, bed: Bed | None = None,
     if bed_size:
         return Bed(box(0, 0, *bed_size), [], tower), "manual"
     if bed is not None:
-        return Bed(bed.shape, list(bed.exclude), tower or bed.prime_tower), "printer"
+        return replace(bed, exclude=list(bed.exclude), prime_tower=tower or bed.prime_tower), "printer"
     if proj is not None:
         return proj, "project"
     return Bed(box(0, 0, *DEFAULT_BED)), "default"
@@ -176,7 +176,8 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
         footprints[-1].narrower = geo.narrower(footprints[-1], min_area) if turned else ()
     bed, _ = resolve_bed(project, bed, bed_size)
     obstacles = bed_obstacles(bed, avoid_prime_tower)
-    obstacle_clearances = [0.0] * len(obstacles)
+    first_fixed = len(obstacles)
+    obstacle_clearances = [0.0] * first_fixed
     fixed_models = {}
     for oid, o in project.objects.items():
         if oid in recipe:
@@ -187,11 +188,13 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
                 if outline := outlines.get(Pose(oid, i)):
                     f = geo.place(outline.shape, 0, *item.transform[:2, 3])
                 extra = extras.get(oid, 0.0)
-                if f.distance(bed.shape) <= extra:
+                if f.distance(bed.plate) <= extra:
                     if f is not model:
                         fixed_models[len(obstacles)] = model
                     obstacles.append(f)
                     obstacle_clearances.append(extra)
+    if bed.shared is not None and not all(map(bed.shape.contains, obstacles[first_fixed:])):
+        bed = replace(bed, shape=bed.shared, shared=None)       # they need another nozzle, and Orca takes one for all
     # Holes in obstacles are never used (filled), and the outline is simplified
     # conservatively so the solver stays fast; validation uses the exact shapes.
     solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(geo.reserved(o, r), float("inf")),
@@ -228,7 +231,7 @@ def _middle(job: Job, params: NestParams, placements: list[Placement]) -> tuple[
         room = room.difference(shapely.multipoints((keep[:, None] - corners).reshape(-1, 2)).convex_hull)
     if room.is_empty:
         return None
-    (x0, y0, x1, y1), (a0, b0, a1, b1) = hull.bounds, job.bed.shape.bounds
+    (x0, y0, x1, y1), (a0, b0, a1, b1) = hull.bounds, job.bed.plate.bounds
     move = nearest_points(room, Point((a0 + a1 - x0 - x1) / 2, (b0 + b1 - y0 - y1) / 2))[0]
     return (max((x1 - x0) / (a1 - a0), (y1 - y0) / (b1 - b0)),
             [replace(p, x=p.x + move.x, y=p.y + move.y) for p in placements])
@@ -274,6 +277,15 @@ def save(result: JobResult, out_path: str | None = None) -> str:
     return p.write_nested(result.job.ids[0], result.placements, out_path or nested_path(p.path))
 
 
+def only_nozzle(result: JobResult) -> str:
+    """"left" or "right" if just this one of the nozzles that Orca may pick reaches all parts."""
+    bed = result.job.bed
+    outlines = (geo.place(result.job.footprints[p.part].at(p.angle), p.angle, p.x, p.y) for p in result.placements)
+    if bed.shared is None or all(map(bed.shared.contains, outlines)):
+        return ""
+    return "left" if bed.shape.centroid.x < bed.shared.centroid.x else "right"
+
+
 _SUPPORT = .42   # opacity of support around a solid model
 
 
@@ -286,18 +298,18 @@ def _reserve_stroke(extra: float, colour: str = "currentColor") -> str:
             ' stroke-linejoin="round" paint-order="stroke fill"')
 
 
-def _preview_base(bed: Polygon, obstacles, margin: float, width_px: int, fixed_start=None,
+def _preview_base(bed: Bed, obstacles, margin: float, width_px: int, fixed_start=None,
                   extras=(), models=None) -> list[str]:
-    x0, y0, x1, y1 = bed.bounds
+    x0, y0, x1, y1 = bed.plate.bounds
     pad = 4
     vb = f"{x0 - pad:.1f} {-y1 - pad:.1f} {x1 - x0 + 2 * pad:.1f} {y1 - y0 + 2 * pad:.1f}"
     parts = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="{vb}" width="{width_px}" '
              f'style="max-width:100%;height:auto">',
              # CSS variables only work in style=, not in SVG presentation attributes
-             f'<path d="{geo.to_svg_path(bed)}" style="fill:var(--bed,#2a2f36);stroke:var(--muted,#888)" '
+             f'<path d="{geo.to_svg_path(bed.plate)}" style="fill:var(--bed,#2a2f36);stroke:var(--muted,#888)" '
              f'stroke-width="0.6"/>']
-    inner = bed.buffer(-margin, join_style="mitre")
-    if margin and not inner.is_empty:
+    inner = bed.shape.buffer(-margin, join_style="mitre")
+    if not inner.is_empty and not inner.equals(bed.plate):
         parts.append(f'<path d="{geo.to_svg_path(inner)}" fill="none" style="stroke:var(--muted,#888)" '
                      f'stroke-width="0.4" stroke-dasharray="2 2"/>')
     for idx, ob in enumerate(obstacles):
@@ -314,7 +326,7 @@ def _preview_base(bed: Polygon, obstacles, margin: float, width_px: int, fixed_s
 def original_preview(projections: Projections, cancel: threading.Event) -> str:
     project = projections.project
     bed = project.bed()
-    parts = _preview_base(bed.shape, bed.exclude, 0, 480)
+    parts = _preview_base(bed, bed.exclude, 0, 480)
     if bed.prime_tower is not None:
         parts.append(f'<path id="tower" d="{geo.to_svg_path(bed.prime_tower)}" fill="#b0704f"/>')
     definitions = {}
@@ -381,13 +393,13 @@ def inspect_plate(projections: Projections, extras: dict[str, float], spacing: f
             if item.printable:
                 shapes.append(projections.world(oid, i))
                 radii.append(extras.get(oid, 0.0))
-    svg, count, more = _conflict_marks(shapes, radii, bed.shape, bed_obstacles(bed, avoid_tower),
+    svg, count, more = _conflict_marks(shapes, radii, bed.plate, bed_obstacles(bed, avoid_tower),
                                        spacing, margin)
     return {"svg": svg, "count": count, "more": more}
 
 
 def _job_preview(job: Job, margin: float, width_px: int) -> list[str]:
-    return _preview_base(job.bed.shape, job.obstacles, margin, width_px, job.fixed_start, job.obstacle_clearances,
+    return _preview_base(job.bed, job.obstacles, margin, width_px, job.fixed_start, job.obstacle_clearances,
                          job.fixed_models)
 
 
@@ -397,7 +409,7 @@ def preview_template(job: Job, params: NestParams) -> str:
     parts = _job_preview(job, params.margin, 480)
     if len(job.obstacles) > fixed_start:
         marks, count, _ = _conflict_marks(job.obstacles[fixed_start:], job.obstacle_clearances[fixed_start:],
-                                          job.bed.shape, job.obstacles[:fixed_start], params.spacing, params.margin)
+                                          job.bed.plate, job.obstacles[:fixed_start], params.spacing, params.margin)
         if count:
             parts.append(f'<g id="fixed-conflicts">{marks}</g>')
     parts.append('<defs>')

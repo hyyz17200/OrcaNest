@@ -83,6 +83,18 @@ If you entered extra room for a part with supports while **Keep clear of support
 
 If the filament has a shrinkage value such as 99.5%, Orca enlarges the parts before printing. OrcaNest works with the enlarged size and says so in the log. If the filaments on a plate have different values, Orca does not compensate, and OrcaNest uses the original size as well.
 
+### Printers with two nozzles
+
+On the Bambu Lab H2D, H2C and X2D, most of the bed can be reached by both nozzles, and a strip along the edge only by one of them. OrcaNest picks the area by the filament grouping of the plate:
+
+| Filament grouping | Area for the parts |
+|---|---|
+| Filament-Saving Mode with a single filament | What the main nozzle reaches. This is the right one on the H2D and H2C, and the left one on the X2D |
+| Custom Mode | What the nozzle you chose reaches, or the area shared by both if you use both |
+| Anything else | The area shared by both nozzles |
+
+Parts are centred on the middle of the bed, which both nozzles reach. Only a very full plate moves to one side and uses the strip of the main nozzle. A note below the result then says which nozzle reaches all parts. If your filament is on the other one, first choose the nozzle with Custom Mode in Orca, then optimize again.
+
 ### Examples for sets
 
 | On the plate | Per set when the window opens | Example result |
@@ -111,6 +123,7 @@ python -m orcanest project.3mf --list      # list the object IDs
 | `project3mf.py` | Reads Orca and Bambu 3MF files, including the sub-model files of the production extension, component transforms, part types and `printable_area`/`bed_exclude_area`. Writes the copies |
 | `supports.py` | Prepares a copy of the project, slices it in the background, reads the outline of the supports in each direction from the G-code, and checks that the toolpaths match the positions of the parts |
 | `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
+| `tower.py` / `nozzles.py` | Works out the size and place of the prime tower, and which part of the bed the nozzles in use reach |
 | `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
 | `nesting.py` | Packs single parts with knapsack and strip searches. For sets, it fixes the quantity of each part, tries rotations and packing directions within the time limit, and only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
 | `pipeline.py` | Runs the steps in order: outlines, search, centring and checks |
@@ -129,6 +142,7 @@ Meshes, scale and orientation (instance matrix = Rz(θ) · original matrix), mat
 - **Keep clear of prime tower** is decided anew each time the window opens. It is ticked if Orca will print one on this plate. That takes an enabled prime tower and either more than one filament, a smooth timelapse or clumping detection. Other plates and unused filament slots do not count. This is estimated from printable models, painting, filament changes and process settings before slicing, so the real use can differ. While the prime tower is enabled, you can change the tick for the current window. The area follows from the number of filaments, the layer height and the height of the print. It includes the brim and the angle of the tower, and is usually 1 to 4 mm larger than the real tower. On the command line, use `--ignore-prime-tower` to ignore it.
 - **Slice after applying**, so that Orca checks the toolpaths. With Arachne walls, Orca widens very thin places to the minimum line width. Gaps can then be up to 0.1 mm smaller than the spacing.
 - **The command line knows nothing about supports** and does not read the remembered extra room.
+- Printers with two nozzles are only checked by slicing in Orca, not on real hardware.
 - Slicing in the background is only tested on Windows. OrcaNest needs permission to run `orca-slicer`. If you choose No, Orca disables the plugin.
 - OrcaNest warns about projects that print by object. The toolhead needs clearance there, which a dense layout does not leave.
 - After you click **Stop**, the current step of the search and the final checks still have to finish.
