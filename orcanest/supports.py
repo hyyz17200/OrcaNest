@@ -171,7 +171,7 @@ class Copy:
         # The command line swaps values that are not listed as changed for those of
         # the system preset. With nothing listed at all it keeps every stored value.
         settings["different_settings_to_system"] = ["" for _ in settings.get("different_settings_to_system", [])]
-        if self.project.tower_layers:
+        if self.project.prints_tower:
             settings["independent_support_layer_height"] = "0"
         # The poses may print with fewer filaments than the plate, which alone can change what is in force.
         for key, percentage in zip(SHRINKAGE, self.project.shrinkage):

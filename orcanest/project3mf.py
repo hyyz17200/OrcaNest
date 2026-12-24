@@ -23,7 +23,7 @@ from shapely.affinity import translate
 from shapely.geometry import Polygon
 
 from . import tower
-from .settings import first, truthy
+from .settings import first, polygon, truthy
 
 NS_CORE = "http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 NS_PROD = "http://schemas.microsoft.com/3dmanufacturing/production/2015/06"
@@ -428,36 +428,17 @@ class Project3MF(Scene):
             raise
 
 
-def _points_polygon(v) -> Polygon | None:
-    """Orca point list ('0x0,256x0,...' or ['0x0', ...]) -> polygon."""
-    if v is None:
-        return None
-    if isinstance(v, str):
-        v = v.split(",")
-    pts = []
-    try:
-        for p in v:
-            x, y = str(p).strip().lower().split("x")
-            pts.append((float(x), float(y)))
-    except ValueError:
-        return None
-    if len(pts) < 3:
-        return None
-    poly = Polygon(pts)
-    return poly if poly.is_valid and poly.area > 0 else None
-
-
 def bed_from_config(cfg: dict | None, filaments=(), height=lambda: 0.0) -> Bed | None:
     """``height`` of the print is only asked for if there is a prime tower."""
     if not cfg:
         return None
-    area = _points_polygon(cfg.get("printable_area"))
+    area = polygon(cfg.get("printable_area"))
     if area is None:
         return None
-    excl = [p for p in (_points_polygon(cfg.get("bed_exclude_area")),) if p is not None]
+    excl = [p for p in (polygon(cfg.get("bed_exclude_area")),) if p is not None]
     if truthy(cfg.get("enable_wrapping_detection")):
         for key in ("wrapping_exclude_area", "head_wrap_detect_zone"):
-            p = _points_polygon(cfg.get(key))
+            p = polygon(cfg.get(key))
             if p is not None:
                 excl.append(p)
     prime_tower = tower.outline(cfg, filaments, height()) if truthy(cfg.get("enable_prime_tower")) else None

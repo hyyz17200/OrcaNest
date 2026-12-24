@@ -54,9 +54,12 @@ def size(shape):
     ({**BAMBU, **PLAIN}, 8, 4, (-3.5, -3.4, 38.5, 56.4)),
     ({**BAMBU, "timelapse_type": "1"}, 1, 6, (-3.1, -3.4, 9.9, 9.5)),
     ({**BAMBU, "timelapse_type": "1"}, 1, 90, (-3.1, -3.4, 25.5, 25.6)),
+    ({**BAMBU, "enable_wrapping_detection": "1"}, 1, 90, (-3.5, -3.5, 16.0, 16.0)),     # on the P2S, only 4 mm tall
+    ({**BAMBU, "enable_wrapping_detection": "1", "timelapse_type": "1"}, 1, 90, (-3.4, -3.4, 23.7, 23.7)),
     ({**BAMBU, "wipe_tower_fillet_wall": "0"}, 3, 6, (-4.8, -4.8, 33.9, 33.5)),
     (H2D, 2, 6, (-0.8, -1.0, 24.2, 22.8)),
     (H2D, 4, 6, (-0.7, -0.9, 35.2, 34.8)),
+    ({**H2D, "enable_wrapping_detection": "1"}, 1, 90, (-0.6, -0.7, 13.1, 13.1)),
     (XL, 2, 6, (-3.7, -3.7, 26.7, 26.3)),
     (XL, 5, 6, (-3.7, -3.7, 50.7, 47.4)),
     ({**XL, **PLAIN}, 4, 6, (-3.7, -3.7, 63.7, 26.7)),

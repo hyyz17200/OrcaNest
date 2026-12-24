@@ -43,7 +43,7 @@ class Project:
     def __init__(self, parts, turned=0, copies=1):
         self.parts = parts
         self.plate = NS(index=1)
-        self.tower_layers = False
+        self.prints_tower = False
         self.shrinkage = 100., 100.
         self.objects, self.instances = {}, {}
         for n, name in enumerate(parts):
@@ -106,7 +106,7 @@ def test_angles_add_to_the_template_and_fixed_instances_keep_theirs(lab):
 
 def test_copy_is_rewritten_for_one_plate(lab):
     job = lab({"body": (BODY, branch), "pin": (PIN, branch)}, turned=20)
-    job.project.tower_layers = True
+    job.project.prints_tower = True
     job.extract([Pose("71", 0, 90)])
     job.extract([Pose("71", 0, 180)])
     files = job.slicer.copies[-1]

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from shapely.geometry import Polygon
+
 
 def first(v):
     if isinstance(v, (list, tuple)):
@@ -24,3 +26,22 @@ def numbers(v, default: float = 0.0) -> list[float]:
         except ValueError:
             out.append(default)
     return out or [default]
+
+
+def polygon(v) -> Polygon | None:
+    """An area from its corners: '0x0,256x0,...' or ['0x0', ...]."""
+    if v is None:
+        return None
+    if isinstance(v, str):
+        v = v.split(",")
+    pts = []
+    try:
+        for p in v:
+            x, y = str(p).strip().lower().split("x")
+            pts.append((float(x), float(y)))
+    except ValueError:
+        return None
+    if len(pts) < 3:
+        return None
+    poly = Polygon(pts)
+    return poly if poly.is_valid and poly.area > 0 else None

@@ -758,10 +758,16 @@ def test_an_empty_limit_is_none(plugin_mod):
     (True, [1], {"enable_support": "1", "support_filament": "2"}, {"enable_support": "0"}, False),
     (True, [2], {}, {"outer_wall_filament_id": "1"}, True),
     (True, [1], {"brim_type": "no_brim", "brim_filament_id": "2"}, {}, False),
+    (True, [1, 2], {"print_sequence": "by object"}, {}, False),
+    (True, [1], {"timelapse_type": "1"}, {}, True),                             # smooth
+    (False, [1], {"timelapse_type": "1"}, {}, False),
+    (True, [1], {"enable_wrapping_detection": "1", "wrapping_exclude_area": "145x310,256x310,256x326"}, {}, True),
+    (True, [1], {"enable_wrapping_detection": "1"}, {}, False),                 # not on this printer
 ])
 def test_tower_uses_print_assignments(plugin_mod, enabled, parts, settings, overrides, expected):
     reg = plugin_mod[1]
     reg["settings"] = dict(settings, enable_prime_tower=str(int(enabled)), filament_colour="#000000;#ffffff")
+    reg["sequence"] = settings.get("print_sequence", "by layer")
     reg["parts"] = [dict(type="part", filament=slot) for slot in parts]
     reg["overrides"] = overrides
     cap, win, reg = opened(plugin_mod)

@@ -3,7 +3,7 @@
 Its size follows from the filaments, the layer height and the height of the print. On Bambu Lab
 printers every filament wipes in whole rows of its own. Elsewhere every change pushes the old
 filament out and purges the new one. Most profiles then make the area square, and let ribs
-stick out at its corners. Checked against the G-code of 31 plates for 14 printers.
+stick out at its corners. Checked against the G-code of 36 plates for 15 printers.
 """
 
 from __future__ import annotations
@@ -18,6 +18,7 @@ from .settings import first, numbers, truthy
 
 KEYS = (
     "wipe_tower_x", "wipe_tower_y", "wipe_tower_rotation_angle", "wipe_tower_type", "wipe_tower_filament",
+    "wrapping_detection_layers",
     "prime_tower_width", "prime_tower_brim_width", "prime_tower_line_width", "prime_tower_infill_gap",
     "wipe_tower_wall_type", "wipe_tower_rib_width", "wipe_tower_extra_rib_length", "wipe_tower_fillet_wall",
     "wipe_tower_cone_angle", "wipe_tower_extra_spacing", "wipe_tower_extra_flow", "prime_volume", "prime_volume_mode",
@@ -42,13 +43,16 @@ def outline(cfg: dict, filaments=(), height: float = 0.0) -> Polygon | None:
     if len(slots) > 1 and extra > 0:
         slots = sorted({*slots, extra})
     smooth, clumping = truthy(cfg.get("timelapse_type")), truthy(cfg.get("enable_wrapping_detection"))
-    if len(slots) == 1 and not smooth and not clumping:
-        slots *= 2      # Orca prints no tower for one filament. If it does all the same, there is a second one.
 
     bambu = str(first(cfg.get("printer_model"))).startswith("Bambu Lab") or first(cfg.get("wipe_tower_type")) == "type1"
     line = bambu and _number(cfg, "prime_tower_line_width") or 1.25 * _number(cfg, "nozzle_diameter", .4)
     bottom = _number(cfg, "initial_layer_print_height") or .2
     layer = min(_number(cfg, "layer_height") or bottom, bottom)
+    if len(slots) == 1 and not smooth:
+        if clumping:    # The tower ends with the last check.
+            height = min(height, _number(cfg, "wrapping_detection_layers", 20) * bottom)
+        else:           # Orca prints no tower for one filament. If it does all the same, there is a second one.
+            slots *= 2
     width = _number(cfg, "prime_tower_width", 60)
     # The taller the print, the deeper the tower, so that it does not fall over.
     firm = float(np.interp(height, (5, 100, 250, 350), (5, 20, 40, 60)))

@@ -19,7 +19,7 @@ import numpy as np
 from . import tower
 from .geometry import rotation_z
 from .project3mf import SHRINKAGE, BuildItem, Component, ObjectInfo, Scene, has_support
-from .settings import truthy
+from .settings import polygon, truthy
 
 _FEATURES = ("outer_wall_filament_id", "inner_wall_filament_id", "sparse_infill_filament_id",
              "internal_solid_filament_id", "top_surface_filament_id", "bottom_surface_filament_id")
@@ -277,7 +277,7 @@ class LiveProject(Scene):
         # The purge of a filament change needs the most room in the thinnest layer.
         self.project_settings["layer_height"] = min((float(h) for h in layers if h), default=None)
         bed = self.bed()
-        self.avoid_prime_tower = len(self.filaments) > 1 and bed is not None and bed.prime_tower is not None
+        self.avoid_prime_tower = self.prints_tower and bed is not None and bed.prime_tower is not None
         self._unshared = object()
 
     def same_as(self, other) -> bool:
@@ -298,12 +298,14 @@ class LiveProject(Scene):
                 for oid, _, _, instances, _ in self.stamp[2]}
 
     @property
-    def tower_layers(self) -> bool:
-        """With a prime tower, Orca prints support in the same layers as the object."""
+    def prints_tower(self) -> bool:
+        """Whether this plate gets a prime tower. Orca then also prints support in the layers of the object."""
         settings = self.project_settings
         return truthy(settings.get("enable_prime_tower")) and (
             len(self.filaments) > 1 and self.plate.sequence != "by object"
-            or truthy(settings.get("enable_wrapping_detection")) or truthy(settings.get("timelapse_type")))
+            # The nozzle parks on it for every photo of a smooth timelapse, and to look for clumps.
+            or truthy(settings.get("timelapse_type"))
+            or truthy(settings.get("enable_wrapping_detection")) and polygon(settings.get("wrapping_exclude_area")) is not None)
 
     def outline_key(self, pose) -> tuple:
         """Two poses with the same key have the same support, in this window or in a later one."""
@@ -313,7 +315,7 @@ class LiveProject(Scene):
         # Tree support takes its grid from the object's first instance. Quarter turns leave it unchanged.
         grid = [] if np.allclose(turn, np.round(turn), rtol=0, atol=1e-4) else first.ravel()
         numbers = np.round(np.concatenate([matrix[:3, :3].ravel(), matrix[2:3, 3], grid]), 4) + 0.0
-        return (self.supported[pose.oid] or (self._unshared, pose.oid), self.tower_layers, self.shrinkage,
+        return (self.supported[pose.oid] or (self._unshared, pose.oid), self.prints_tower, self.shrinkage,
                 tuple(numbers.tolist()))
 
     def _mesh(self, path, objectid):
