@@ -76,6 +76,10 @@ python -m venv .venv
 
 `python -m orcanest 工程.3mf` 可在命令行处理已保存的 3MF。
 
+## 特别感谢
+
+感谢 [**Organizer**](https://cloud.orcaslicer.com/p/5bf381fd42d4) 的作者 [bloodf](https://github.com/bloodf)。OrcaNest 0.7.0 的简洁界面和小批量居中受到了它的启发。Organizer 同样按真实轮廓排版，支持 OrcaSlicer 2.5 和逐件打印，也推荐你试试。
+
 ## 许可
 
 [GPLv3](LICENSE)。内附 CPython 的 `python3.dll`，使用 [PSF 许可](orcanest/_dll/LICENSE-PYTHON.txt)。依赖 PackingSolver（MIT）、Shapely（BSD）和 NumPy（BSD）。

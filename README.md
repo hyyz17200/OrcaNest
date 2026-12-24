@@ -76,6 +76,10 @@ python -m venv .venv
 
 `python -m orcanest project.3mf` nests a saved 3MF from the command line.
 
+## Special thanks
+
+To [bloodf](https://github.com/bloodf), author of [**Organizer**](https://cloud.orcaslicer.com/p/5bf381fd42d4). Its clean window and the way it centers small batches inspired OrcaNest 0.7.0. Organizer also nests by real outlines, runs on OrcaSlicer 2.5 and supports by-object printing, so check it out too.
+
 ## License
 
 [GPLv3](LICENSE). Bundles CPython's `python3.dll` under the [PSF license](orcanest/_dll/LICENSE-PYTHON.txt). Uses PackingSolver (MIT), Shapely (BSD) and NumPy (BSD).
