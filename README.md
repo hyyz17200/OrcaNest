@@ -58,12 +58,12 @@ With supports, **Optimize** first pauses Orca for a few seconds to export a copy
 ## How it works
 
 1. Project each part's mesh onto the bed and take its true outline. For parts with supports, slice a copy of the project in the background and add the supports to the outline.
-2. Expand it by the reserve you set, then simplify it for the solver.
+2. Expand it by the extra room you set, then simplify it for the solver.
 3. Search for dense layouts with [PackingSolver](https://github.com/fontanf/packingsolver).
 4. Measure the gaps again on the original outlines and drop any part that fails.
 5. Write positions and rotations back to the project, then read them back to confirm.
 
-More detail is in the [user guide (Chinese)](docs/guide.zh-CN.md).
+More detail is in the [user guide](docs/guide.md).
 
 ## Development
 

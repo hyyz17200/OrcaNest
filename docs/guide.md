@@ -1,0 +1,135 @@
+# OrcaNest user guide
+
+[简体中文](guide.zh-CN.md)
+
+For installation and a quick start, see the [README](../README.md).
+
+## Use
+
+1. Open the plate, set up orientation, material and print settings, then open OrcaNest. There is no need to select a model or save the project first. Orca's main window takes no input while the OrcaNest window is open.
+2. **Check the parts.** All copies of an object share one row, with the first copy on the plate as the template. The parts that make up an object move together. **Per set** starts with the simplest ratio of what is on the plate, and is hidden when there is only one kind of part. The box in front of a name has the colour that the part has in the preview.
+   - Parts you untick stay where they are, and the layout goes around them.
+   - Greyed-out parts cannot be arranged. The copies on this plate must be printable, and all copies must have the same scale and mirroring.
+   - Parts with a **support** tag [keep clear of their supports](#supports).
+3. **Click Optimize.** The preview updates whenever more complete sets fit. You can stop at any time. At the end, OrcaNest checks the original outlines, drops parts that conflict and keeps only complete sets, so there can be slightly fewer parts than during the search. The search is time-limited and does not guarantee the best possible layout.
+4. **Click Apply or Apply and slice.** The one you used last is highlighted. OrcaNest makes sure that the project has not changed, then writes each position and reads it back. It never saves the project. Check the result in Orca and save it yourself.
+5. **Undo the whole layout.** After applying, Orca shows a notification in the lower right corner. **Undo layout** takes you back to the state before, in about 11 s for 60 parts. The notification disappears after about five minutes, or stays if slicing gave warnings. If you have moved parts or changed quantities since, OrcaNest refuses, so that your own changes are not lost.
+
+Optimize again after changing parts or settings. If you close the window without applying, the result is kept until you quit Orca. As long as the project has not changed, open OrcaNest again and apply it. Parts with painted supports or variable layer height are the exception.
+
+**Apply and slice** adds the print time and the filament weight to the notification. If Orca reports warnings or slicing fails, the notification says so. The layout stays and can still be undone. Orca's "too close to others" message compares convex hulls and appears for every interlocked layout, so it does not count as a warning.
+
+### Settings
+
+| Setting | Meaning | Default |
+|---|---|---|
+| Spacing | Smallest distance between parts | 2 mm |
+| Margin | Smallest distance from a part to the edge of the bed | 3 mm |
+| Rotate | Allowed angles, starting from the template's current direction | Free |
+| Limit | Most parts or sets to place. Leave it empty to fill the plate | None |
+| Advanced → Longest search | Search time. It ends earlier when the limit is reached or you click **Stop** | 120 s |
+
+**Rotate** offers Free, 45° steps, 90° steps, 0° / 180° and Off. Supports change with the angle, and each direction has to be sliced on its own. Parts with supports therefore only turn in multiples of 90°. To keep them as they are, tick **Do not rotate parts with support** under **Advanced**. To place a long part diagonally, turn it by 45° in Orca before you open OrcaNest.
+
+**Small batches.** When a limit leaves room on the plate, OrcaNest takes about 5 s more to pull the parts together in the middle of the bed. A full plate is centred as a whole. If a fixed part, the prime tower or an excluded area is in the way, the parts stop as close to the middle as they can.
+
+### Window
+
+- Drag the divider between the list and the preview to change the width. Double-click it to go back to automatic, which follows the length of the part names.
+- The taller the window, the more rows the list shows.
+- OrcaNest remembers the size of the window, the width of the list and the settings. Whether to keep clear of the prime tower is decided anew for each plate.
+- Red marks in the preview show where parts on the current plate overlap, leave the bed or are too close. They appear before you optimize, up to 150 of them.
+
+### Supports
+
+Parts with supports, enforced support layers or a raft have a **support** tag next to their name. When you click **Optimize**, OrcaNest does this:
+
+1. **Export a copy of the project.** Orca pauses for a few seconds, or about 10 s for large models. The copy includes unsaved changes. Your project stays as it is.
+2. **Slice it in the background** with your own OrcaSlicer, to get the outline of the supports in each direction. Five kinds of parts in 16 directions take about 20 s, a model with 1.93 million faces in 4 directions about 45 s. This does not use up search time.
+3. **Search.** In the preview, solid colours are the model and translucent areas are its supports. Each copy is checked with the real outline for its own angle.
+
+Good to know:
+
+- **Nothing is sliced twice.** The outlines are kept until you quit Orca, so a new quantity or spacing goes straight to the search. Only changes to the model, its tilt or the slicing settings need new ones. Parts with painted supports or variable layer height are sliced again each time you open the window.
+- **Parts that stay in place** are avoided together with their supports.
+- **Directions that do not fit on the bed** are left out. A note below the result says so.
+- **If reading the supports fails**, OrcaNest names the part and the angle. It never treats this as "no support". You can untick **Keep clear of supports** under **Advanced** to use only the model outlines and the extra room you entered.
+- The red marks before optimizing do not include supports.
+
+### Brims and extra room
+
+**Ordinary brims get no room of their own.** Orca merges or trims brims that meet, and cuts off what would leave the bed. Adhesion may be weaker there.
+
+To give certain parts more room, or to keep brims apart, tick **Extra room per part** under **Advanced**. The list then has a **Room (mm)** column. Enter a distance from 0 to 50 mm, which is kept on every side. It applies to all copies in the row, and starts at the outer edge of the supports if there are any. Parts that stay in place can have extra room too. Unticking the option clears all values.
+
+The smallest distance between two parts is the room of both plus the spacing. With 2 mm spacing and 3 mm margin:
+
+| Case | Smallest distance |
+|---|---|
+| Bracket with 5 mm room, clip with none | 5 + 0 + 2 = 7 mm |
+| Two brackets with 5 mm room each | 5 + 5 + 2 = 12 mm |
+| Bracket to the edge of the bed | 5 + 3 = 8 mm |
+| Bracket to an excluded area or the prime tower | 5 + 2 = 7 mm |
+
+**Room for brims** reads the brim settings of each part and raises its room to the brim width plus the gap. Larger values stay. A 5 mm brim with a 0.1 mm gap gives 5.1 mm. This only covers outer brims, with or without an inner one, and skips parts whose brim size is unknown or out of range. If the base of a part is smaller than its projection, the value is larger than necessary.
+
+The preview shows the extra room as a translucent border. The gaps and margins in the result are measured without it, and only for the parts of this layout.
+
+**OrcaNest remembers the values** for the project, plate and part. In saved projects, it recognises parts by path, plate number, name and geometry, and keeps up to 1000 entries above zero. Unsaved projects, and separate objects with the same name and shape on one plate, are only told apart until you quit Orca. The values stay valid when you move a part, turn it around Z or change its quantity. After a change of tilt, scale or mirroring, check the values with an orange border. The values are stored in the plugin's settings, not in the 3MF, and never change the model.
+
+If you entered extra room for a part with supports while **Keep clear of supports** was off, it may have been meant for the supports. When you turn the option on again, choose **Clear** or **Keep both** before you optimize.
+
+### Filament shrinkage
+
+If the filament has a shrinkage value such as 99.5%, Orca enlarges the parts before printing. OrcaNest works with the enlarged size and says so in the log. If the filaments on a plate have different values, Orca does not compensate, and OrcaNest uses the original size as well.
+
+### Examples for sets
+
+| On the plate | Per set when the window opens | Example result |
+|---|---|---|
+| 1 base | 1 part | 37 parts |
+| 1 base, 2 clips | base 1, clip 2 | 12 sets · 36 parts |
+| 12 bases, 24 clips | base 1, clip 2 | 12 sets · 36 parts |
+
+OrcaNest works out the ratio once, when the window opens. After that, your own changes count. If the numbers on the plate do not form a useful ratio, click **One of each** to start over.
+
+**Log** under **Advanced** shows the search and the checks as they happen. It keeps the last 300 lines and is cleared when the next search starts.
+
+## Command line (one kind of part only)
+
+```
+python -m orcanest project.3mf [--object ID] [--max 60] [--spacing 2] [--margin 3] [--time 120]
+                    [--rotation-step 0] [--bed 256x256] [-o output.3mf] [--svg preview.svg] [-v]
+python -m orcanest project.3mf --list      # list the object IDs
+```
+
+## How it works
+
+| Module | What it does |
+|---|---|
+| `orca_bridge.py` | Copies meshes and transforms on the UI thread, identifies objects by their stable IDs, and applies, undoes and slices from the Script worker thread |
+| `project3mf.py` | Reads Orca and Bambu 3MF files, including the sub-model files of the production extension, component transforms, part types and `printable_area`/`bed_exclude_area`. Writes the copies |
+| `supports.py` | Prepares a copy of the project, slices it in the background, reads the outline of the supports in each direction from the G-code, and checks that the toolpaths match the positions of the parts |
+| `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
+| `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
+| `nesting.py` | Packs single parts with knapsack and strip searches. For sets, it fixes the quantity of each part, tries rotations and packing directions within the time limit, and only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
+| `pipeline.py` | Runs the steps in order: outlines, search, centring and checks |
+| `validator.py` | Measures the real distances from the original projections and the supports at the chosen angle. Checks edges, spacing, overlaps and obstacles independently of the solver, and restores complete sets after dropping conflicts |
+| `session.py` / `plugin.py` / `ui_page.py` | Orca window, background threads, progress and preview |
+
+When the command line writes a 3MF, it only rebuilds `<build>` in `3D/3dmodel.model`. All other bytes stay as they are, including the `p:UUID`/`p:path` prefixes.
+In `model_settings.config`, it updates the `model_instance` entries of plate 1, with new `identify_id` values, and `assemble_item`.
+It deletes `plate_N.gcode`, `.md5` and `plate_N.json`, empties `gcode_file` and clears the plate data in `slice_info.config`.
+Meshes, scale and orientation (instance matrix = Rz(θ) · original matrix), materials, filaments and process settings are kept.
+
+## Known limits
+
+- OrcaNest uses the origin and the prime tower position of the current plate. It avoids other printable objects on the plate, excluded areas of the bed and the clumping detection area if that is enabled. Unlock a locked plate first. The command line always works on plate 1.
+- An object can have copies on several plates. The limit counts for the current plate, while Orca allows 1000 copies per object in total. Current nightlies delete copies from the end of the global list. If that would remove copies from another plate, OrcaNest stops before it changes anything. Keep the quantity on this plate, or first use **Set as Individual Objects** in Orca for the copies on it.
+- **Keep clear of prime tower** is decided anew each time the window opens. It is ticked if the prime tower is enabled and the parts on this plate use more than one filament. Other plates and unused filament slots do not count. This is estimated from printable models, painting, filament changes and process settings before slicing, so the real use can differ. While the prime tower is enabled, you can change the tick for the current window. The area is estimated from the width of the tower. Raise the spacing if the real tower is deeper. On the command line, use `--ignore-prime-tower` to ignore it.
+- **Slice after applying**, so that Orca checks the toolpaths. With Arachne walls, Orca widens very thin places to the minimum line width. Gaps can then be up to 0.1 mm smaller than the spacing.
+- **The command line knows nothing about supports** and does not read the remembered extra room.
+- Slicing in the background is only tested on Windows. OrcaNest needs permission to run `orca-slicer`. If you choose No, Orca disables the plugin.
+- OrcaNest warns about projects that print by object. The toolhead needs clearance there, which a dense layout does not leave.
+- After you click **Stop**, the current step of the search and the final checks still have to finish.
+- PackingSolver is an abi3 build and depends on `python3.dll`, while the Python in Orca only comes with `python312.dll`. OrcaNest includes the official CPython 3.12 forwarder `python3.dll` (PSF license) and uses it only if the normal import fails (see `_compat.py`).
