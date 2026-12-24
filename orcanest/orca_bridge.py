@@ -3,8 +3,12 @@ from __future__ import annotations
 
 from .i18n import tr
 
+import gettext
 import hashlib
 import math
+import os
+import re
+import sys
 import time
 import traceback
 from dataclasses import dataclass
@@ -52,6 +56,16 @@ def command(host, name, *, wait=60, **args):
             raise StillRunning(tr(f"{name} is waiting for Orca job {reply['job']}. Check Orca before retrying.", f"{name} 仍在等待 Orca，任务 {reply['job']}。请检查 Orca，不要重复提交。"))
         reply = host.tools.call("app_wait", {"for": "job", "job": reply["job"], "timeout_s": 5})
     return reply
+
+
+def screen_size(state) -> tuple[float, float]:
+    """The screen that Orca is on, without the taskbar, in the units that create_window takes."""
+    window = state["window"]
+    x, y = (at + length / 2 for at, length in zip(window.get("position", (0, 0)), window["size"]))
+    screens = sorted(state["displays"], key=lambda s: not s["primary"])
+    screen = next((s for s in screens if s["x"] <= x < s["x"] + s["width"] and s["y"] <= y < s["y"] + s["height"]), screens[0])
+    scale = screen["scale"] if state["platform"] == "windows" else 1    # physical pixels only there
+    return screen["width"] / scale, screen["height"] / scale
 
 
 def inventory(host):
@@ -487,10 +501,30 @@ def show_tab(host, tab):
         traceback.print_exc()
 
 
-_VALIDATE_WARNING = 9  # NotificationType::ValidateWarning
+def _hull_warning(language):
+    """Recognise Orca's warning that parts are too close to each other.
+
+    It compares convex hulls, so any interlocked layout has it. Conflicting toolpaths
+    are reported separately. The numbers of the notification types change between
+    nightlies, so go by the text, as Orca translates it. Any other text counts.
+    """
+    translate = str
+    try:
+        for name in (language, language.split("_")[0]):
+            path = os.path.join(os.path.dirname(sys.executable), "resources", "i18n", name, "OrcaSlicer.mo")
+            if os.path.isfile(path):
+                with open(path, "rb") as file:
+                    translate = gettext.GNUTranslations(file).gettext
+                break
+    except Exception:
+        traceback.print_exc()
+    before, after = map(re.escape, translate("%1% is too close to others, and collisions may be caused.").split("%1%"))
+    tower = re.escape(translate("Prime tower is too close to others, and collisions may be caused.\n").strip())
+    # A heading, then a line per part. A link to the first part ends the last line.
+    return re.compile(rf"[^\n]*(\n(?!.*{tower}){before}.+{after}.*)+").fullmatch
 
 
-def slice_plate(host, plate: Plate) -> dict:
+def slice_plate(host, plate: Plate, language: str) -> dict:
     """Slice one plate and return its statistics and Orca's warnings."""
     # Slicing a full plate takes minutes. Orca shows its own progress and Cancel.
     reply = command(host, "plate_slice", wait=7200, plates=plate.index, timeout_s=7200)
@@ -501,10 +535,7 @@ def slice_plate(host, plate: Plate) -> dict:
     if outcome != "ok" or reply.get("status") != "done":
         detail = result.get("error") or outcome or reply.get("status")
         raise RuntimeError(tr(f"Slicing did not finish. {detail}", f"切片未完成：{detail}"))
-    # Orca's "too close to others" check compares convex hulls, so any interlocked
-    # layout triggers it. Conflicting toolpaths are reported separately.
-    ignored = {n["text"] for n in command(host, "app_state").get("notifications", [])
-               if n.get("type") == _VALIDATE_WARNING}
+    expected = _hull_warning(language)
     warnings = [n for n in reply.get("notifications", [])
-                if n["text"] not in ignored and not n["text"].startswith("OrcaNest")]
+                if not expected(n["text"]) and not n["text"].startswith("OrcaNest")]
     return {**result, "warnings": len(warnings)}

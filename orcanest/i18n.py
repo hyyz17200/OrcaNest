@@ -4,8 +4,8 @@ from contextvars import ContextVar
 chinese = ContextVar("orcanest_chinese", default=False)
 
 
-def host_is_chinese(host) -> bool:
-    """Call from the Script worker: the preference is read with a host tool."""
+def host_language(host) -> str:
+    """Orca's language, such as zh_CN. Call from the Script worker: the preference is read with a host tool."""
     try:
         if hasattr(host, "app_language"):
             code = host.app_language()
@@ -13,8 +13,12 @@ def host_is_chinese(host) -> bool:
             code = host.tools.call("preferences_get", {"keys": ["language"]})["items"][0]["value"]
     except Exception:
         # The GUI may be unavailable. Never keep the window from opening.
-        return False
-    return isinstance(code, str) and code.strip().lower().replace("-", "_").split("_")[0] == "zh"
+        return ""
+    return code.strip().replace("-", "_") if isinstance(code, str) else ""
+
+
+def is_chinese(language: str) -> bool:
+    return language.lower().split("_")[0] == "zh"
 
 
 def tr(en: str, zh: str) -> str:

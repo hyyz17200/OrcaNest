@@ -6,16 +6,21 @@ from .i18n import tr
 
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import reduce
 from typing import Callable
 
+import numpy as np
+import shapely
 from shapely import shortest_line
-from shapely.geometry import Polygon, box
+from shapely.affinity import translate
+from shapely.geometry import Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import nearest_points
 
 from . import geometry as geo
 from . import clearance, validator
-from .nesting import Choice, LayoutFn, NestParams, Nester
+from .nesting import SAFETY, Choice, LayoutFn, NestParams, Nester
 from .project3mf import Bed, Placement, Scene, has_support, nested_path
 from .supports import Outline, Pose
 
@@ -76,14 +81,15 @@ def list_objects(project: Scene) -> list[dict]:
 def project_warnings(project: Scene) -> list[str]:
     out = []
     if str(project.project_settings.get("print_sequence", "")).lower() == "by object":
-        out.append(tr("Printing by object needs extra toolhead clearance. Switch to by layer or increase spacing.", "工程使用“逐件打印（by object）”：喷头/龙门需要更大间隙，密排后 Orca 会报碰撞。请改为“逐层打印（by layer）”或加大间距。"))
-    live = getattr(project, "object_settings", {}).values()
-    if not live and has_support(project.project_settings):
-        out.append(tr("The command line version does not see supports. Increase spacing, or use the plugin.",
-                      "命令行版不识别支撑。请加大间距，或改用插件。"))
-    if any(s.get("brim_type") not in (None, "no_brim", "") for s in live or [project.project_settings]):
-        out.append(tr("No room is kept for brims. Orca joins or trims brims that meet. Add a reserve to keep them apart.",
-                      "排版不为 Brim 留位置，相遇的 Brim 由 Orca 合并或裁剪。需要各自独立时请填写额外预留。"))
+        out.append(tr("This project prints by object, which needs extra room for the toolhead. Switch to by layer, or increase the spacing.",
+                      "工程设为逐件打印，喷头需要更大间隙。请改为逐层打印，或加大间距"))
+    if not getattr(project, "object_settings", None):     # The plugin sees supports and can keep room for brims.
+        if has_support(project.project_settings):
+            out.append(tr("The command line version does not see supports. Increase spacing, or use the plugin.",
+                          "命令行版不识别支撑。请加大间距，或改用插件。"))
+        if project.project_settings.get("brim_type") not in (None, "no_brim", ""):
+            out.append(tr("No room is kept for brims. Orca joins or trims brims that meet.",
+                          "排版不为 Brim 留位置，相遇的 Brim 由 Orca 合并或裁剪。"))
     if project.bed() is None:
         out.append(tr("No bed config in the 3MF. Using the current printer or default bed size.", "3MF 内没有打印机热床配置，使用当前打印机或默认热床尺寸。"))
     return out
@@ -203,20 +209,58 @@ def _choices(footprints) -> list[Choice]:
     return [Choice(tuple(fp.solver for fp in pick), tuple(fp.angles for fp in pick)) for pick in picks]
 
 
+def _middle(job: Job, params: NestParams, placements: list[Placement]) -> tuple[float, list[Placement]] | None:
+    """The group as near to the middle of the bed as it can go in one piece, and the share of the bed that it spans."""
+    hulls, points = {}, []
+    for p in placements:
+        fp = job.footprints[p.part]
+        key = p.part, round(p.angle) % 360 if fp.outlines else 0
+        if key not in hulls:
+            hulls[key] = geo.reserved(fp.at(p.angle).convex_hull, fp.clearance)
+        points.append(shapely.get_coordinates(geo.place(hulls[key], p.angle, p.x, p.y)))
+    hull = shapely.multipoints(np.concatenate(points)).convex_hull
+    corners = shapely.get_coordinates(hull)
+    # All moves that keep every corner on the bed and the group off the obstacles.
+    inner = job.bed.shape.buffer(-params.margin - SAFETY, join_style="mitre")
+    room = reduce(shapely.intersection, (translate(inner, -x, -y) for x, y in corners))
+    for obstacle, extra in zip(job.obstacles, job.obstacle_clearances):
+        keep = shapely.get_coordinates(geo.reserved(obstacle.convex_hull, params.spacing + extra + SAFETY))
+        room = room.difference(shapely.multipoints((keep[:, None] - corners).reshape(-1, 2)).convex_hull)
+    if room.is_empty:
+        return None
+    (x0, y0, x1, y1), (a0, b0, a1, b1) = hull.bounds, job.bed.shape.bounds
+    move = nearest_points(room, Point((a0 + a1 - x0 - x1) / 2, (b0 + b1 - y0 - y1) / 2))[0]
+    return (max((x1 - x0) / (a1 - a0), (y1 - y0) / (b1 - b0)),
+            [replace(p, x=p.x + move.x, y=p.y + move.y) for p in placements])
+
+
 def run(job: Job, params: NestParams,
         on_progress: Callable[[int, float, str], None] | None = None,
         cancel: threading.Event | None = None,
         on_layout: LayoutFn | None = None,
         on_log: Callable[[str], None] | None = None) -> JobResult:
     t0 = time.time()
-    res = Nester(_choices(job.footprints), job.bed.shape, params,
-                 job.solver_obstacles, on_progress, cancel, on_layout, job.quantities, on_log).run()
+    nester = Nester(_choices(job.footprints), job.bed.shape, params,
+                    job.solver_obstacles, on_progress, cancel, on_layout, job.quantities, on_log)
+    res = nester.run()
+    groups = []
+    if len(res.placements) == params.max_count * nester.per_set > 1:
+        # The limit left room to spare. A few seconds find nearly all of what there is to gain.
+        groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.ways[:2]]
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
+    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances)
     placements, report = validator.legalize(
         job.footprints, res.placements, job.bed.shape,
-        params.spacing, params.margin, job.obstacles, job.quantities,
-        clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances)
+        params.spacing, params.margin, job.obstacles, job.quantities, **rules)
+    if len(placements) < len(res.placements):
+        groups = []
+    moved = [m for group in (placements, *groups) if group and (m := _middle(job, params, group))]
+    for _, group in sorted(moved, key=lambda m: m[0]):
+        found = validator.check(job.footprints, group, job.bed.shape, params.spacing, params.margin, job.obstacles, **rules)
+        if found.ok:
+            placements, report = group, found
+            break
     return JobResult(job, params, placements, report, len(res.placements), time.time() - t0,
                      res.history, res.log, res.area_sets)
 

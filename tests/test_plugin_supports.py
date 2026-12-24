@@ -182,7 +182,7 @@ def test_failures_are_explained_and_leave_nothing_behind(orca, tmp_path):
     send({"type": "copy"})
     session.join()
     message = win.posted[-1]["message"]
-    assert "「square」90°" in message and "the mesh is broken" in message and "避让实际支撑" in message
+    assert "「square」90°" in message and "the mesh is broken" in message and "避让支撑" in message
     assert session.result is None and not list(tmp_path.iterdir())
     # The way out works without a slice. Quarter turns stay.
     runs = len(reg["slicer"].runs)
@@ -192,15 +192,19 @@ def test_failures_are_explained_and_leave_nothing_behind(orca, tmp_path):
     close(cap, win)
 
 
-def test_without_rotation_one_direction_is_enough(orca):
+def test_only_directions_that_are_allowed_are_sliced(orca):
     cap, win, reg = opened(orca)
-    cap.active.session.join()
-    assert start(cap, win, **request(support_rotation="360"))
+    session = cap.active.session
+    session.join()
+    assert start(cap, win, **request(hold=True))
     assert [round(p[1]) for p in reg["slicer"].runs[0]] == [90]
     assert {p[2] for p in _wait(win, "result")["poses"]} == {0}
-    # The other three are fetched once they are needed.
-    assert start(cap, win, **request(support_rotation="90"))
-    assert _wait(win, "extract")["count"] == 3
+    # The others are fetched once they are needed.
+    assert not start(cap, win, **request(rotation_step="360"))
+    assert start(cap, win, **request(rotation_step="180"))
+    assert _wait(win, "extract")["count"] == 1 and session.result.job.footprints[0].angles == (0, 180)
+    assert start(cap, win, **request(rotation_step="45"))
+    assert _wait(win, "extract")["count"] == 2 and session.result.job.footprints[0].angles == (0, 90, 180, 270)
     close(cap, win)
 
 
@@ -265,7 +269,7 @@ def test_directions_that_do_not_fit_are_left_out(orca):
     # Turned by 90 degrees on the plate, so 90 and 270 lie along the bed.
     assert session.result.job.footprints[0].angles == (90, 270) and result["count"] == 1
     assert "0° 后连同支撑放不进热床" in result["cap"] and "180°" in result["cap"]
-    start(cap, win, **request(support_rotation=360, margin=1))
+    start(cap, win, **request(hold=True, margin=1))
     assert win.posted[-1]["message"] == "「square」连同支撑放不进热床"
     close(cap, win)
 

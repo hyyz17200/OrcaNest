@@ -18,7 +18,7 @@ import traceback
 from dataclasses import replace
 from typing import Callable
 
-from . import clearance, pipeline, supports
+from . import __version__, clearance, pipeline, supports
 from ._compat import import_packingsolver, program, quiet_imports
 from .geometry import place
 from .nesting import Cancelled, NestParams
@@ -28,15 +28,14 @@ from .supports import Pose
 Post = Callable[[dict], None]
 
 
+_MOST = 1000    # instances of one object that Orca allows, and so the most that a search can use
 _LABELS = {
-    "max_count": ("Quantity limit", "数量上限"),
-    "spacing": ("Part spacing (mm)", "模型间距 (mm)"),
-    "margin": ("Bed margin (mm)", "热床边距 (mm)"),
-    "time_limit": ("Time limit (s)", "求解时间上限 (s)"),
-    "rotation_step": ("Rotation", "旋转"),
-    "support_rotation": ("Rotation with support", "有支撑件旋转"),
+    "max_count": ("Limit", "上限"),
+    "spacing": ("Spacing", "间距"),
+    "margin": ("Margin", "边距"),
+    "time_limit": ("Longest search", "最长用时"),
+    "rotation_step": ("Rotate", "旋转"),
 }
-_ROTATIONS = {"rotation_step": (0, 45, 90, 180, 360), "support_rotation": (90, 360)}
 
 
 def _num(params: dict, key: str, default: float, lo: float, hi: float) -> float:
@@ -58,9 +57,9 @@ def error_text(exc: Exception) -> str:
 
 
 def parse_params(params: dict) -> NestParams:
-    count = _num(params, "max_count", 60, 1, 1000)
+    count = _MOST if params.get("max_count", "") == "" else _num(params, "max_count", _MOST, 1, _MOST)
     if not float(count).is_integer():
-        raise ValueError(tr("The quantity limit must be a whole number.", "数量上限必须是整数"))
+        raise ValueError(tr("The limit must be a whole number.", "「上限」必须是整数"))
     p = NestParams(
         max_count=int(count),
         spacing=_num(params, "spacing", 2.0, 0.0, 50.0),
@@ -80,17 +79,18 @@ def preferences(values: dict) -> dict:
         if key not in values or isinstance(values[key], bool):
             continue
         try:
-            saved[key] = getattr(parse_params({key: values[key]}), key)
+            number = getattr(parse_params({key: values[key]}), key)
         except (ValueError, OverflowError):
             continue
-    for key, choices in _ROTATIONS.items():
-        try:
-            if float(values[key]) in choices:
-                saved[key] = float(values[key])
-        except (KeyError, TypeError, ValueError):
-            continue
-    if isinstance(values.get("avoid_supports"), bool):
-        saved["avoid_supports"] = values["avoid_supports"]
+        saved[key] = "" if values[key] == "" else number    # an empty limit is none
+    try:
+        if float(values["rotation_step"]) in (0, 45, 90, 180, 360):
+            saved["rotation_step"] = float(values["rotation_step"])
+    except (KeyError, TypeError, ValueError):
+        pass
+    for key in ("avoid_supports", "hold", "slice"):
+        if isinstance(values.get(key), bool):
+            saved[key] = values[key]
     return saved
 
 
@@ -204,7 +204,7 @@ class Session:
                    "bed": {"w": round(w, 2), "h": round(h, 2),
                            "prime_tower": bed.prime_tower is not None},
                    "warnings": pipeline.project_warnings(self.project)})
-        text = tr("Project loaded. Ready to optimize.", "已读取当前工程，可开始优化")
+        text = tr("Current plate", "当前盘")
         if last is not None:
             self.result, self.request, self.notes = last.result, last.request, last.notes
             self.post({"type": "restore", "recipe": self.request[0], "params": self.request[1]})
@@ -247,7 +247,7 @@ class Session:
         self.result = self.request = None
         if not isinstance(recipe, dict) or not recipe or not self.project.targets.issuperset(recipe):
             raise ValueError(tr("Select eligible objects on this plate.", "请勾选当前盘可排版的零件"))
-        if any(type(q) is not int or not 1 <= q <= 1000 for q in recipe.values()):
+        if any(type(q) is not int or not 1 <= q <= _MOST for q in recipe.values()):
             raise ValueError(tr("Enter a whole number from 1 to 1000 per set.", "每套用量必须是 1 到 1000 的整数"))
         p = parse_params(params)
         extras = clearance.parse(params.get("clearances", {}), self.project.objects)
@@ -257,7 +257,8 @@ class Session:
         if not limit:
             raise ValueError(tr("Orca allows up to 1000 instances per object.", "实例数量超出 Orca 每个模型 1000 个的上限"))
         # Support is generated anew for every rotation. Quarter turns cover most needs.
-        turns = (0, 90, 180, 270) if _num(params, "support_rotation", 90, 0, 360) == 90 else (0,)
+        step = 360 if params.get("hold") is True else p.rotation_step
+        turns = {180: (0, 180), 360: (0,)}.get(step, (0, 90, 180, 270))
         angles = {oid: turns for oid in recipe if oid in self.project.supported}
         avoid_supports = params.get("avoid_supports", True) is not False
         poses = [Pose(oid, 0, angle) for oid in angles for angle in turns]
@@ -302,8 +303,8 @@ class Session:
             copy = supports.Copy(os.path.join(folder, supports.COPY), self.project, program(), self._cancel)
             found = supports.Extractor(copy, self.project.bed(), models).run()
         except supports.SliceError as exc:
-            raise RuntimeError(str(exc) + tr("\nClear Keep clear of real supports to lay out with reserves only.",
-                                             "\n可以取消勾选「避让实际支撑」，只按模型和手填预留排版。")) from exc
+            raise RuntimeError(str(exc) + tr("\nClear Advanced > Keep clear of supports to go without.",
+                                             "\n可以取消勾选「高级」里的「避让支撑」再排版。")) from exc
         self.outlines.update((key, found[pose]) for key, pose in missing.items())
         self.post({"type": "log", "line": tr(f"Support outlines · {len(missing)} poses · {time.time() - started:.1f} s",
                                              f"支撑轮廓 · {len(missing)} 个朝向 · 用时 {time.time() - started:.1f} 秒")})
@@ -351,7 +352,8 @@ class Session:
                        f"支撑 · {name} · 投影 {fp.exact.area:.0f} mm²，含支撑最大 {whole:.0f} mm²"))
         for note in self.notes:
             log(note)
-        log(tr(f"Per set {' + '.join(map(str, job.quantities))} · Time limit {params.time_limit:g} s", f"每套用量 {' + '.join(map(str, job.quantities))} · 时间上限 {params.time_limit:g} 秒"))
+        log(f"OrcaNest {__version__} · " + tr(f"Per set {' + '.join(map(str, job.quantities))} · Longest search {params.time_limit:g} s",
+                                               f"每套 {' + '.join(map(str, job.quantities))} · 最长用时 {params.time_limit:g} 秒"))
         for oid, value in extras.items():
             if value:
                 label = self.project.objects[oid].name
@@ -381,19 +383,14 @@ class Session:
         return quantity
 
     def _cap_note(self, res) -> str:
-        """Say so when a quantity limit, not the plate, ended the search."""
+        """Say so when Orca's limit, not the plate or the user's own limit, ended the search."""
         limit, per_set = res.params.max_count, sum(res.job.quantities)
-        if res.solver_count < limit * per_set or res.area_sets <= limit:
+        if (res.solver_count < limit * per_set or res.area_sets <= limit
+                or parse_params(self.request[1]).max_count == limit < _MOST):
             return ""
-        many = per_set > 1
-        reached = count_text(limit, sets=many)
-        if parse_params(self.request[1]).max_count > limit or limit >= 1000:
-            return tr(f"Stopped at {reached}. Orca allows up to 1000 instances per object.",
-                      f"已排到 {reached}，达到 Orca 每个模型 1000 个实例的上限")
-        room = count_text(res.area_sets, sets=many)
-        return tr(f"Stopped at your limit of {reached}. The plate may hold more, up to about {room} by area. "
-                  "Raise the limit and optimize again.",
-                  f"已达到设定的上限 {reached}，盘上可能还放得下更多（按面积估算最多约 {room}）。可调高上限后重新优化")
+        reached = count_text(limit, sets=per_set > 1)
+        return tr(f"Stopped at {reached}. Orca allows up to 1000 instances per object.",
+                  f"已排到 {reached}，达到 Orca 每个模型 1000 个实例的上限")
 
     def _post_template(self, job, params: NestParams):
         self.post({"type": "preview", "svg": pipeline.preview_template(job, params),

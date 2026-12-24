@@ -12,6 +12,9 @@ Single-copy strategy (all inside one time budget):
 Kits probe fixed multiples of the requested quantities on the bed and
 in strips. Only complete sets are published.
 
+Where a limit ended the search, ``pull_together`` finds a small group for the
+middle of the bed.
+
 Every layout returned is checked again by ``validator`` on the exact
 footprint, so solver tolerances can never leak into the output.
 """
@@ -34,7 +37,7 @@ from . import geometry as geo
 from .project3mf import Placement
 
 # Extra solver-side clearance (mm) so the exact-geometry validator never trips.
-_SAFETY = 0.02
+SAFETY = 0.02
 
 
 class Cancelled(Exception):
@@ -223,15 +226,18 @@ class Nester:
                 except Exception:
                     pass
 
-    def _builder(self, objective, bin_shape, way: Way, copies):
+    def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None):
+        """``aspect`` is the height / width of a box to keep small, away from the bed and its obstacles."""
         ir = self.ir
         b = ir.InstanceBuilder()
         b.set_objective(objective)
-        bid = b.add_bin_type(bin_shape, item_bin_minimum_spacing=self.params.margin + _SAFETY, copies=1)
-        for ob in self.obstacles:
+        if aspect:
+            b.set_open_dimension_xy_aspect_ratio(aspect)
+        bid = b.add_bin_type(bin_shape, item_bin_minimum_spacing=self.params.margin + SAFETY, copies=1)
+        for ob in () if aspect else self.obstacles:
             for poly in geo.polygons(ob):
                 did = b.add_defect(bid, 0, _shape_with_holes(self.ir, Polygon(poly.exterior)))
-                b.set_item_defect_minimum_spacing(bid, did, self.params.spacing + _SAFETY)
+                b.set_item_defect_minimum_spacing(bid, did, self.params.spacing + SAFETY)
         for part, own, quantity in zip(way.choice.parts, way.choice.angles, self.quantities):
             items = [ir.ItemShape(s) for s in self.shapes[id(part)]]
             # In partial knapsack solutions avoid favouring tiny parts by count.
@@ -239,7 +245,7 @@ class Nester:
             b.add_item_type(items if len(items) > 1 else items[0],
                             allowed_rotations=[(a, a, False) for a in own] or way.rotations,
                             profit=profit, copies=int(copies * quantity))
-        b.set_item_item_minimum_spacing(self.params.spacing + _SAFETY)
+        b.set_item_item_minimum_spacing(self.params.spacing + SAFETY)
         return b.build()
 
     def _optimize(self, instance, budget: float, on_solution):
@@ -277,7 +283,7 @@ class Nester:
 
     # -------------------------------------------------------------- phases
     def knapsack(self, budget: float, way: Way, sets: int | None = None):
-        sets = sets or self.params.max_count
+        sets = sets or self.upper
         if self.per_set == 1:
             self._note(tr(f"Knapsack {way.name} · Up to {count_text(sets)} ({budget:.1f}s)", f"背包求解 {way.name} · 最多 {sets} 件 ({budget:.1f}s)"))
         ir = self.ir
@@ -329,10 +335,33 @@ class Nester:
         self._optimize(inst, budget, on_sol)
         return len(self.best) >= n * self.per_set
 
+    def pull_together(self, n: int, way: Way, budget: float) -> list[Placement]:
+        """Exactly n copies in a small box with the proportions of the bed. The group still needs a place on it."""
+        self._note(tr(f"Pulling the parts together · {way.name} ({budget:.1f}s)", f"收拢零件 · {way.name} ({budget:.1f}s)"))
+        x0, y0, x1, y1 = self.bed.bounds
+        side = 4 * max(x1 - x0, y1 - y0)
+        best = []
+
+        def on_sol(sol):
+            if sol.number_of_items() == n * self.per_set:
+                best[:] = self._items(sol)
+
+        try:
+            self._optimize(self._builder(self.Objective.OpenDimensionXY, self.ir.build_rectangle(0, side, 0, side),
+                                         way, n, aspect=(y1 - y0) / (x1 - x0)), budget, on_sol)
+        except RuntimeError as e:
+            self._note(f"instance error: {str(e)[-120:]}")
+        except Cancelled:
+            pass    # the smallest group so far will do
+        return best
+
     def run(self) -> NestResult:
         """Search until the time limit; Stop (cancel) keeps the best layout so far."""
         bound = count_text(self.upper, sets=self.per_set > 1)
-        self._note(tr(f"Area upper bound · {bound}", f"面积估算上限 {bound}"))
+        if self.upper < self.area_sets:
+            self._note(tr(f"Limit · {bound}", f"数量上限 {bound}"))
+        else:
+            self._note(tr(f"Area upper bound · {bound}", f"面积估算上限 {bound}"))
         try:
             self._search()
         except Cancelled:
@@ -370,6 +399,8 @@ class Nester:
     def _search(self):
         if self.per_set > 1:
             return self._search_sets()
+        if not self.upper:
+            return
         T = self.params.time_limit
 
         # 1) knapsack baseline on the real bed shape

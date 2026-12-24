@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import subprocess
+import struct
 import sys
 import threading
 import time
@@ -83,7 +84,8 @@ def _fake_orca():
     orca.register_capability = lambda cls: reg["caps"].append(cls)
     orca.request_permissions = lambda **kw: reg.__setitem__("perms", kw)
     reg.update(calls=[], errors=[], closed=False, plate=0, current=0, origin=[0, 0],
-               first_origin=[0, 0], locked=False, other_plates={}, preset={"tree_support_branch_angle": "45"}, exports=[])
+               first_origin=[0, 0], locked=False, other_plates={}, preset={"tree_support_branch_angle": "45"}, exports=[],
+               platform="windows", displays=[dict(x=0, y=0, width=3840, height=2100, scale=1.25, primary=True)])
     matrix = np.eye(4)
     matrix[:3, 3] = [100, 100, 5]
     matrix[:2, :2] = [[0, -1], [1, 0]]
@@ -107,11 +109,12 @@ def _fake_orca():
         reg["calls"].append((name, args))
         if name == "app_state":
             return dict(tab="prepare", plates={"current": reg["current"]}, printer_technology="FFF",
+                        platform=reg["platform"], displays=reg["displays"], window=dict(position=[100, 50], size=[1500, 900]),
                         selection=dict(objects=[0]), project=dict(name="Unsaved", path=reg.get("path", "")),
                         notifications=reg.get("notifications", []))
         if name == "plate_list":
             return {"items": [dict(index=i, name="", current=i == reg["current"], locked=reg["locked"],
-                                   origin=reg["origin"] if i else reg["first_origin"], print_sequence="by layer",
+                                   origin=reg["origin"] if i else reg["first_origin"], print_sequence=reg.get("sequence", "by layer"),
                                    wipe_tower=[10 + i*50, 200]) for i in range(3)]}
         if name == "view_set":
             assert not reg["windows"][-1].open and args == {"tab": "prepare"}
@@ -190,6 +193,8 @@ def plugin_mod(monkeypatch):
     for m in [m for m in sys.modules if m.startswith("orcanest")]:
         monkeypatch.delitem(sys.modules, m)
     pkg = importlib.import_module("orcanest")
+    # Most tests reach their limit at once. Do not spend seconds on a tighter group in each of them.
+    importlib.import_module("orcanest.nesting").Nester.pull_together = lambda *args: []
     yield pkg, reg
     for m in [m for m in sys.modules if m.startswith("orcanest")]:
         sys.modules.pop(m, None)
@@ -221,7 +226,7 @@ def open_window(cap, reg):
     cap.execute()
     win = reg["windows"][-1]
     assert win.kw["style"] == 1
-    win.kw["on_message"]({"type": "ready"})
+    win.kw["on_message"]({"type": "ready", "width": win.kw["width"] - 14, "height": win.kw["height"] - 37})
     return win
 
 
@@ -246,6 +251,15 @@ def wait_closed(cap):
             return
         time.sleep(.01)
     pytest.fail("worker did not exit")
+
+
+def test_orca_without_host_tools_is_refused(plugin_mod, monkeypatch):
+    """Orca 2.5 can install the plugin from Orca Cloud but has no tools to call."""
+    pkg, reg = plugin_mod
+    monkeypatch.delattr(sys.modules["orca"].host, "tools")
+    with pytest.raises(RuntimeError, match="2.6 or later"):
+        pkg.OrcaNestPlugin().register_capabilities()
+    assert reg["perms"] is None and not reg["caps"]
 
 
 def test_plugin_registration_and_flow(plugin_mod):
@@ -317,7 +331,8 @@ def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
     result = _wait(win, "result")
     assert result["valid"] and result["solver_count"] == 71
     assert len(result["poses"]) == result["count"] == 70
-    assert result["poses"] == snapshots[-1][:-1]
+    # The same layout without the overlap, moved to the middle in one piece.
+    assert np.array(result["poses"]) - snapshots[-1][:-1] == pytest.approx(np.tile([26, 56, 0, 0], (70, 1)))
     win.close()
     wait_closed(cap)
 
@@ -326,9 +341,9 @@ def test_bad_params_reported(plugin_mod):
     cap, win, reg = opened(plugin_mod)
     cap.active.session.join()
     win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"spacing": "-1"}})
-    assert win.posted[-1]["message"] == "「模型间距 (mm)」必须在 0 到 50 之间"
+    assert win.posted[-1]["message"] == "「间距」必须在 0 到 50 之间"
     win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"margin": ""}})
-    assert win.posted[-1]["message"] == "「热床边距 (mm)」请输入数字"
+    assert win.posted[-1]["message"] == "「边距」请输入数字"
     win.close()
     wait_closed(cap)
     assert all(not name.startswith("object_t") for name, _ in reg["calls"])
@@ -417,7 +432,7 @@ def test_calls_that_orca_was_too_busy_for_are_repeated(plugin_mod):
     host.tools.call = call
     win.kw["on_message"](dict(type="apply", **REQUEST, slice=True))
     wait_closed(cap)
-    assert {"object_set_instances", "object_transform", "plate_slice", "app_state"} <= {name for name, _ in refused}
+    assert {"object_set_instances", "object_transform", "plate_slice"} <= {name for name, _ in refused}
     assert not reg["errors"] and len(reg["items"]) == 12
     assert sum(name == "object_transform" for name, _ in reg["calls"]) == 12
     level, text, *_ = reg["notes"][0]
@@ -492,15 +507,47 @@ def test_apply_and_slice_reports_statistics(plugin_mod):
     assert names.index("plate_slice") > len(names) - 1 - names[::-1].index("object_transform")
 
 
-def test_convex_hull_spacing_warning_is_not_reported(plugin_mod):
-    # Orca raises it for every interlocked layout.
-    close = dict(level="warning", text="square is too close to others")
+CLOSE = "%1% is too close to others, and collisions may be caused."
+TOWER = "Prime tower is too close to others, and collisions may be caused.\n"
+
+
+def catalogue(messages):
+    """A compiled translation file as Orca ships them."""
+    pairs = sorted((k.encode(), v.encode()) for k, v in {"": "Content-Type: text/plain; charset=UTF-8\n", **messages}.items())
+    at, tables, data = 28 + 16 * len(pairs), [], b""
+    for column in zip(*pairs):
+        for text in column:
+            tables += [len(text), at + len(data)]
+            data += text + b"\0"
+    return struct.pack(f"<7I{len(tables)}I", 0x950412de, 0, len(pairs), 28, 28 + 8 * len(pairs), 0, 0, *tables) + data
+
+
+@pytest.mark.parametrize("language, folder", [("zh_CN", "zh_CN"), ("de_DE", "de"), ("en_US", None)])
+@pytest.mark.parametrize("extra, reported", [
+    ([], False),                                                        # only the hulls
+    (["Warning:\nsquare has floating regions Jump to [square]"], True),  # and a real warning
+    ([TOWER], True),                                                    # Orca puts this one into the same message
+])
+def test_only_the_convex_hull_warning_is_expected(plugin_mod, monkeypatch, tmp_path, language, folder, extra, reported):
+    # Every interlocked layout has it. Notifications have a type, but its numbers differ between nightlies.
+    texts = {CLOSE: CLOSE, TOWER: TOWER}
+    if folder:
+        texts = {CLOSE: "%1%离其它对象太近，可能会发生碰撞。", TOWER: "擦拭塔离其他对象太近，可能会发生碰撞。\n"}
+        path = tmp_path / "resources" / "i18n" / folder / "OrcaSlicer.mo"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(catalogue(texts))
+    monkeypatch.setattr(sys, "executable", str(tmp_path / "orca-slicer.exe"))
+    sys.modules["orca"].host.app_language = lambda: language
+    lines = [texts[CLOSE].replace("%1%", name) for name in ("square", "clip v2.stl", "square")]
+    tower = "".join(texts[TOWER] for text in extra if text == TOWER)
+    notes = ["WARNING:\n" + "\n".join(lines) + tower + " Jump to [square]", *(text for text in extra if text != TOWER)]
     plugin_mod[1]["plate_slice"] = lambda args: dict(
-        status="done", plates=[dict(index=0, outcome="ok", time="5m", filament_g=1)], notifications=[close])
-    plugin_mod[1]["notifications"] = [dict(close, type=9)]
+        status="done", plates=[dict(index=0, outcome="ok", time="5m", filament_g=1)],
+        notifications=[dict(level="warning", text=text) for text in notes])
     cap, reg, before = applied(plugin_mod, slice=True)
     level, text, *_ = reg["notes"][0]
-    assert level == "hint" and "5m" in text and "警告" not in text
+    assert "5m" in text and level == ("warning" if reported else "hint")
+    assert ("警告" in text or "warnings" in text) == reported
 
 
 @pytest.mark.parametrize("reply, expected", [
@@ -535,7 +582,7 @@ def test_plate_local_geometry_and_world_positions(plugin_mod, plate, shift):
     reg["matrix"][:2, 3] += shift
     reg["items"][0]["offset"] = reg["matrix"][:3, 3].tolist()
     cap, win, reg = solved(plugin_mod)
-    assert _wait(win, "init")["plate"] == f"第 {plate+1} 盘"
+    assert win.kw["title"] == f"OrcaNest · Unsaved · 第 {plate+1} 盘"
     project = cap.active.session.project
     assert project.project_settings["wipe_tower_x"] == 10 + plate * 50
     assert project.objects["42"].items[0].transform[:2, 3] == pytest.approx([100, 100])
@@ -607,10 +654,10 @@ def test_shrink_never_deletes_another_plates_instance(plugin_mod):
 def test_preferences_survive_close_without_solving_and_ignore_tower(plugin_mod):
     cap, win, reg = opened(plugin_mod)
     cap.active.session.join()
-    settings = dict(max_count=14, spacing=2.3, margin=4, time_limit=25, rotation_step=45, support_rotation=360,
-                    avoid_supports=False)
+    settings = dict(max_count="", spacing=2.3, margin=4, time_limit=25, rotation_step=45, hold=True, avoid_supports=False,
+                    slice=False)
     win.kw["on_message"]({"type": "preferences", "params": dict(settings, avoid_prime_tower=True, object=42)})
-    win.kw["on_message"]({"type": "preferences", "params": {"spacing": "", "rotation_step": 57, "support_rotation": 45,
+    win.kw["on_message"]({"type": "preferences", "params": {"spacing": "", "rotation_step": 57, "hold": 1,
                                                             "avoid_supports": "no"}})
     win.close()
     wait_closed(cap)
@@ -634,6 +681,67 @@ def test_preferences_use_valid_fields_only(plugin_mod):
     win.close()
     wait_closed(cap)
     assert json.loads(reg["config"]) == {"params": {"spacing": 2.5, "time_limit": 50}, "other": 17}
+
+
+def screen(width, height, scale=1, x=0, primary=True):
+    return dict(x=x, y=0, width=width, height=height, scale=scale, primary=primary)
+
+
+@pytest.mark.parametrize("platform, displays, expected", [
+    ("windows", [screen(3840, 2100, 1.25)], (1320, 1000)),
+    ("windows", [screen(1920, 1040)], (1152, 832)),
+    ("windows", [screen(1366, 728)], (920, 600)),
+    ("windows", [screen(1080, 1880)], (1080, 1000)),    # upright
+    ("macos", [screen(1512, 944, 2)], (1075, 755)),     # already in the units of the window
+    ("windows", [screen(1366, 728, x=-1366), screen(1920, 1040, primary=False)], (1152, 832)),      # where Orca is
+    ("windows", [screen(800, 600, x=5000, primary=False), screen(1920, 1040, x=9000)], (1152, 832)),
+    ("windows", [], (920, 600)),
+])
+def test_window_fits_the_screen_that_orca_is_on(plugin_mod, platform, displays, expected):
+    plugin_mod[1].update(platform=platform, displays=displays)
+    cap, win, reg = opened(plugin_mod)
+    assert (win.kw["width"], win.kw["height"]) == expected
+    cap.active.session.join()
+    win.close()
+    wait_closed(cap)
+    assert "config" not in reg      # Only a size that the user chose is kept.
+
+
+def test_size_and_column_width_are_remembered(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    win.kw["on_message"]({"type": "size", "width": 1486, "height": 1163})
+    win.kw["on_message"]({"type": "column", "width": 410})
+    cap.active.session.join()
+    win.close()
+    wait_closed(cap)
+    chosen = {"view": {"size": [1500, 1200], "column": 410}}
+    assert json.loads(reg["config"]) == chosen
+    for display, expected in ((screen(1366, 728), (1366, 728)), (screen(3840, 2100), (1500, 1200))):
+        reg["displays"] = [display]
+        win = open_window(cap, reg)
+        assert (win.kw["width"], win.kw["height"]) == expected and _wait(win, "init")["column"] == 410
+        cap.active.session.join()
+        win.close()
+        wait_closed(cap)
+        assert json.loads(reg["config"]) == chosen
+
+
+@pytest.mark.parametrize("sliced", [True, False])
+def test_the_last_way_to_apply_is_remembered(plugin_mod, sliced):
+    cap, reg, _ = applied(plugin_mod, slice=sliced)
+    assert json.loads(reg["config"])["params"]["slice"] is sliced
+
+
+def test_an_empty_limit_is_none(plugin_mod):
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    win.kw["on_message"](dict(type="start", recipe={"42": 1}, params={"max_count": "", "time_limit": 1}))
+    session.join()
+    assert _wait(win, "result")["count"] == 400     # all that fit
+    win.close()
+    wait_closed(cap)
+    assert json.loads(reg["config"])["params"]["max_count"] == ""
 
 
 @pytest.mark.parametrize("enabled, parts, settings, overrides, expected", [
@@ -1072,14 +1180,14 @@ def test_window_language_and_worker_messages(plugin_mod, language, zh):
                 raise RuntimeError("GUI unavailable")
             return language
         host.app_language = language_code
-    reg["settings"] = {"brim_type": "auto_brim"}
+    reg["sequence"] = "by object"
     cap, win, reg = solved(plugin_mod)
     html = win.kw["html"]
     assert "[hidden]{display:none!important}" in html    # rows set a display of their own
     assert ("开始优化" if zh else "Optimize") in html and "[[" not in html
     if not zh:
         assert not re.search(r"[一-鿿]", html + json.dumps(win.posted, ensure_ascii=False))
-    assert ("不为 Brim 留位置" if zh else "No room is kept for brims") in _wait(win, "loaded")["warnings"][0]
+    assert ("逐件打印" if zh else "prints by object") in _wait(win, "loaded")["warnings"][0]
     assert ("校验后" if zh else "Validated") in [m["line"] for m in win.posted if m["type"] == "log"][-1]
     win.kw["on_message"](dict(type="apply", recipe={}, params={}))
     assert ("重新优化" if zh else "Optimize again") in win.posted[-1]["message"]
@@ -1164,21 +1272,18 @@ def test_closing_during_search_keeps_the_best_layout(plugin_mod, monkeypatch):
     wait_closed(cap)
 
 
-def test_limit_note_only_when_the_limit_ended_the_search(plugin_mod):
+def test_note_when_the_limit_of_orca_ended_the_search(plugin_mod):
     cap, win, reg = solved(plugin_mod)
-    note = _wait(win, "result")["cap"]
-    assert "上限 12 件" in note and "可调高" in note
-    assert any(m["type"] == "log" and m["line"] == note for m in win.posted)
+    assert _wait(win, "result")["cap"] == ""    # the user knows about their own limit
     session = cap.active.session
-    session.result.solver_count = 11
-    assert session._cap_note(session.result) == ""
-    session.result.solver_count = 12
-    session.result.area_sets = 12
-    assert session._cap_note(session.result) == ""
-    # Lowered by Orca's own cap, so raising the field would not help.
-    session.result.area_sets = 50
-    session.request = (session.request[0], {"max_count": 40})
-    assert "1000" in session._cap_note(session.result) and "可调高" not in session._cap_note(session.result)
+    res = session.result
+    for params, sets, area, expected in (
+            ({"max_count": 40}, 12, 50, "已排到 12 件"), ({"max_count": ""}, 12, 50, "已排到 12 件"), ({}, 1000, 2000, "已排到 1000 件"),
+            ({"max_count": ""}, 12, 12, ""), ({"max_count": 40}, 11, 50, "")):
+        session.request = session.request[0], params
+        res.params.max_count, res.solver_count, res.area_sets = max(sets, 12), sets, area
+        note = session._cap_note(res)
+        assert note.startswith(expected) and bool(note) == bool(expected) and ("1000" in note) == bool(expected)
     win.close()
     wait_closed(cap)
 

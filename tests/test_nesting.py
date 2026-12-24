@@ -1,11 +1,13 @@
 import threading
 
+import pytest
+import shapely
 from shapely.geometry import Polygon, box
 
 from orcanest import geometry as geo
-from orcanest import validator
+from orcanest import pipeline, validator
 from orcanest.nesting import NestParams, nest
-from orcanest.project3mf import Placement
+from orcanest.project3mf import Bed, Placement
 from conftest import star_points
 
 
@@ -186,3 +188,62 @@ def test_fewer_rotations_are_tried_where_support_differs_a_lot():
     even = {a: part.union(arms[0]).union(box(0, 5, 1 + a / 900, 6)) for a in arms}
     assert geo.narrower(geo.simplify_footprint(part, 1, angles=tuple(arms), outlines=even), 1) == ()
     assert geo.narrower(single, 1) == ()
+
+
+ANGLE = Polygon([(0, 0), (40, 0), (40, 10), (10, 10), (10, 30), (0, 30)])
+
+
+def solve(part, bed, params, obstacles=(), clearance=0.0, **kwargs):
+    """Run the whole job. Returns the result, the outlines as placed, and what was logged."""
+    fp = geo.simplify_footprint(part, part.area, clearance=clearance)
+    job = pipeline.Job(None, ("1",), (1,), (fp,), Bed(bed), list(obstacles), list(obstacles), (0.0,) * len(obstacles))
+    log = []
+    res = pipeline.run(job, params, on_log=kwargs.pop("on_log", log.append), **kwargs)
+    assert res.report.ok, res.report.violations
+    return res, [geo.place(part, p.angle, p.x, p.y) for p in res.placements], log
+
+
+def middle(shapes):
+    x0, y0, x1, y1 = shapely.union_all(shapes).bounds
+    return (x0 + x1) / 2, (y0 + y1) / 2
+
+
+def test_limited_quantity_is_pulled_together_in_the_middle():
+    res, shapes, log = solve(ANGLE, box(0, 0, 300, 200), NestParams(max_count=6, time_limit=4), clearance=1.5)
+    x0, y0, x1, y1 = shapely.union_all(shapes).bounds
+    assert res.count == 6 and middle(shapes) == pytest.approx((150, 100), abs=.1)
+    # The group has the proportions of the bed, and a third of its size.
+    assert x1 - x0 < 110 and y1 - y0 < 75 and res.report.min_gap >= 2
+    assert sum("Pulling" in line for line in log) == 2
+
+
+def test_full_plate_is_centred_without_another_search():
+    block = box(0, 0, 90, 80)
+    res, shapes, log = solve(block, Polygon([(0, 0), (120, 0), (150, 30), (150, 120), (0, 120)]), NestParams(max_count=9, time_limit=1))
+    assert res.count == 1 and middle(shapes) == pytest.approx((75, 60))
+    assert not any("Pulling" in line for line in log)
+
+
+def test_group_moves_only_as_far_as_the_obstacles_allow():
+    tower = box(80, 80, 120, 120)
+    res, shapes, _ = solve(ANGLE, box(0, 0, 200, 200), NestParams(max_count=4, spacing=2, margin=3, time_limit=3), [tower])
+    gap = shapely.union_all(shapes).distance(tower)
+    assert 2 <= gap < 4     # as near to the middle as it gets
+    # Two rooms with a wall between them. No place for both parts in one piece, so they stay where they are.
+    wall = box(45, 0, 55, 40)
+    res, shapes, _ = solve(box(0, 0, 30, 30), box(0, 0, 100, 40), NestParams(max_count=2, spacing=2, margin=3, time_limit=3), [wall])
+    left, right = sorted(shapes, key=lambda s: s.centroid.x)
+    assert left.distance(wall) >= 2 and left.bounds[2] < 45 and right.bounds[0] > 55
+
+
+def test_stop_while_pulling_together_keeps_the_layout():
+    cancel = threading.Event()
+    log = []
+
+    def note(line):
+        log.append(line)
+        if "Pulling" in line:
+            cancel.set()
+
+    res, shapes, _ = solve(ANGLE, box(0, 0, 200, 200), NestParams(max_count=5, time_limit=60), cancel=cancel, on_log=note)
+    assert res.count == 5 and middle(shapes) == pytest.approx((100, 100), abs=.1) and res.elapsed < 10

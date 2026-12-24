@@ -1,7 +1,7 @@
-"""OrcaSlicer nightly Script capability, also registered by Orca in Speed Dial."""
+"""OrcaSlicer Script capability, also registered by Orca in Speed Dial."""
 from __future__ import annotations
 
-from .i18n import chinese, count_text, host_is_chinese, tr
+from .i18n import chinese, count_text, host_language, is_chinese, tr
 
 import json
 import threading
@@ -27,11 +27,12 @@ class OrcaNestScript(orca.script.ScriptPluginCapabilityBase):
         return "OrcaNest"
 
     def execute(self):
-        chinese.set(host_is_chinese(orca.host))
+        language = host_language(orca.host)
+        chinese.set(is_chinese(language))
         if self.active is not None:
             return orca.ExecutionResult.skipped(tr("OrcaNest is already open", "OrcaNest 已打开"))
         try:
-            self.active = Window(self)
+            self.active = Window(self, language)
             self.active.open()
         except Exception as exc:
             self.active = None
@@ -107,15 +108,16 @@ class UndoLink:
 
 
 class Window:
-    def __init__(self, capability):
+    def __init__(self, capability, language):
         with quiet_imports():
             from . import orca_bridge  # noqa: F401, for the methods below
             from .session import Session
+        self.language = language
         self.lang_zh = chinese.get()
         self.capability = capability
         self.config = {}
-        self.saved = {}
         self.params = {}
+        self.view = {}      # the size and column width that the user chose
         self.session = Session(self.post)
         self.closed = threading.Event()
         self.last = capability.last
@@ -124,7 +126,8 @@ class Window:
         self.win = None
 
     def open(self):
-        from .orca_bridge import inventory, command, current_plate
+        from .orca_bridge import command, current_plate, inventory
+        from .session import preferences
         state = command(orca.host, "app_state")
         if state["printer_technology"] != "FFF":
             raise ValueError(tr("Open an FFF project to use OrcaNest.", "请在 FFF 工程中运行 OrcaNest"))
@@ -132,12 +135,30 @@ class Window:
         self.rows = inventory(orca.host)
         if not self.rows:
             raise ValueError(tr("Add a model first.", "请先添加模型"))
-        self.name = state["project"]["name"] or tr("Untitled project", "未命名工程")
         self.path = state["project"].get("path") or ""
         self.storage = orca.host.plugin.storage()   # not available to window callbacks
+        config = json.loads(self.capability.get_config())
+        self.config = config if isinstance(config, dict) else {}
+        self.params = preferences(self.config.get("params"))
+        view = self.config.get("view")
+        self.view = view.copy() if isinstance(view, dict) else {}
+        self.size = self._size(state)
+        name = state["project"]["name"] or tr("Untitled project", "未命名工程")
         self.win = orca.host.ui.create_window(
-            html=page_html(self.lang_zh), title=f"OrcaNest {__version__}", width=1040, height=735,
+            html=page_html(self.lang_zh), title=f"OrcaNest · {name} · {self.plate.label}",
+            width=self.size[0], height=self.size[1],
             style=orca.host.ui.WINDOW_MODAL, on_message=self.on_message, on_close=self.on_close)
+
+    def _size(self, state) -> tuple[int, int]:
+        """The size the user gave the window last, or one that shows the whole bed beside the controls."""
+        from .orca_bridge import screen_size
+        try:
+            most = screen_size(state)
+        except (KeyError, IndexError):
+            most = 1280, 720
+        height = min(max(.8 * most[1], 600), 1000)
+        size = self.view.get("size") or (height + 320, height)
+        return tuple(int(min(wanted, limit)) for wanted, limit in zip(size, most))
 
     def on_close(self, *args):
         self.closed.set()
@@ -157,14 +178,10 @@ class Window:
             if self.closed.is_set() or self.plan is not None:
                 return
             if kind == "ready" and self.session.project is None:
+                self.frame = self.size[0] - msg["width"], self.size[1] - msg["height"]
                 from .orca_bridge import LiveProject
                 project = LiveProject(orca.host, self.rows, self.plate)
-                config = json.loads(self.capability.get_config())
-                self.config = config if isinstance(config, dict) else {}
-                self.saved = preferences(self.config.get("params"))
-                self.params = self.saved.copy()
-                self.post({"type": "init", "name": self.name, "plate": self.plate.label,
-                           "params": self.params.copy()})
+                self.post({"type": "init", "params": self.params.copy(), "column": self.view.get("column", 0)})
                 self.session.load(project, self.path, self.config, self.capability.temporary_clearances,
                                   self.last, self.capability.outlines)
                 self.last = self.capability.last = None
@@ -174,6 +191,10 @@ class Window:
                     from .clearance import parse
                     self.session.memory.update(parse(msg["params"]["clearances"], self.session.project.objects),
                                                self.params.get("avoid_supports", True))
+            elif kind == "size":
+                self.view["size"] = [msg["width"] + self.frame[0], msg["height"] + self.frame[1]]
+            elif kind == "column":
+                self.view["column"] = msg["width"]
             elif kind == "inspect" and self.session.memory:
                 self.session.inspect(msg["revision"], msg["params"])
             elif kind == "start" and not self.session.busy:
@@ -190,6 +211,7 @@ class Window:
                     raise ValueError(tr("Layout settings changed. Optimize again.", "排版设置已变化，请重新优化"))
                 self.slice = msg.get("slice") is True
                 self.plan = self.session.project.plan(orca.host, self.session.result)
+                self.params["slice"] = self.slice
                 self.win.close()
         except Exception as exc:
             traceback.print_exc()
@@ -200,17 +222,12 @@ class Window:
             if not self.win.is_open():
                 self.on_close()
         # Persist once even when the user closes the preview without running a job.
-        memory = self.session.memory
-        if self.params != self.saved or (memory and memory.saved != self.config.get("clearances", {})):
+        config = {**self.config, "params": self.params, "view": self.view}
+        if self.session.memory:
+            config["clearances"] = self.session.memory.saved
+        config = {k: v for k, v in config.items() if v or k not in ("params", "view", "clearances")}
+        if config != self.config:
             try:
-                config = self.config.copy()
-                if self.params != self.saved:
-                    config["params"] = self.params
-                if memory:
-                    if memory.saved:
-                        config["clearances"] = memory.saved
-                    else:
-                        config.pop("clearances", None)
                 if not self.capability.save_config(json.dumps(config)):
                     raise RuntimeError(tr("Orca could not save plugin settings.", "Orca 无法写入插件配置"))
             except Exception as exc:
@@ -227,7 +244,7 @@ class Window:
         if self.slice:
             # The layout is in place whatever becomes of the slice.
             try:
-                stats = slice_plate(orca.host, self.plate)
+                stats = slice_plate(orca.host, self.plate, self.language)
                 if "time" in stats:
                     text += tr(f"\nSliced · {stats['time']} · {stats['filament_g']:.1f} g",
                                f"\n切片完成 · {stats['time']} · {stats['filament_g']:.1f} g")
@@ -245,6 +262,10 @@ class Window:
 @orca.plugin
 class OrcaNestPlugin(orca.base):
     def register_capabilities(self):
+        if not hasattr(orca.host, "tools"):
+            # Orca 2.5 runs plugins but has no host tools. It shows this instead of loading the plugin.
+            # Its language is not known here.
+            raise RuntimeError("OrcaNest needs OrcaSlicer 2.6 or later. 需要 OrcaSlicer 2.6 或更新版本。")
         # Orca itself is started in the background to slice a copy of the project.
         orca.request_permissions(threading=True, tools=True, process=[program()])
         orca.register_capability(OrcaNestScript)
