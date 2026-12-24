@@ -12,10 +12,11 @@ license-files = ["LICENSE"]
 requires-python = ">=3.10"
 # Kept minimal on purpose: Orca installs Requires-Dist into the plugin env.
 # Dev/test tools live in requirements-dev.txt; CLI: python -m orcanest
+# PackingSolver comes out almost daily, so its limit is the last version that was tested.
 dependencies = [
-    "numpy>=1.24",
-    "shapely>=2.0",
-    "packingsolver>=0.1.1382",
+    "numpy>=1.24,<3",
+    "shapely>=2.0,<3",
+    "packingsolver>=0.1.1382,<=0.1.1483",
 ]
 
 [project.urls]

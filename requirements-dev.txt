@@ -1,6 +1,4 @@
-numpy>=1.24
-shapely>=2.0
-packingsolver>=0.1.1382
+-e .
 pytest
 trimesh
 mapbox-earcut
