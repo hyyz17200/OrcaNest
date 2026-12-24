@@ -173,6 +173,9 @@ class Copy:
         settings["different_settings_to_system"] = ["" for _ in settings.get("different_settings_to_system", [])]
         if self.project.prints_tower:
             settings["independent_support_layer_height"] = "0"
+        # Orca subtracts the offset of the nozzle, 2 mm on an X1C, from all coordinates in the G-code.
+        if isinstance(offsets := settings.get("extruder_offset"), list):
+            settings["extruder_offset"] = ["0x0" for _ in offsets]
         # The poses may print with fewer filaments than the plate, which alone can change what is in force.
         for key, percentage in zip(SHRINKAGE, self.project.shrinkage):
             if key in settings:

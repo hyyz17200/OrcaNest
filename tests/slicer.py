@@ -87,6 +87,7 @@ class Slicer:
         self.runs.append(printed)
         settings = json.loads(files["Metadata/project_settings.config"])
         self.scale = 100 / float(settings.get("filament_shrink", ["100%"])[0].strip("%"))
+        self.offset = [float(v) for v in settings.get("extruder_offset", ["0x0"])[-1].split("x")]
         self.returncode = 0
         if self.fails(printed):
             self.returncode = 1
@@ -118,7 +119,7 @@ class Slicer:
                 # A feature is only written when it changes, here even before the label.
                 out += [w["feature"] + feature, f"{w['width']}{self.WIDTH}"]
                 for line in lines:
-                    points = [(px + x, py + y) for px, py in line]
+                    points = [(px + x - self.offset[0], py + y - self.offset[1]) for px, py in line]
                     out.append("G1 X{:.3f} Y{:.3f} F9000".format(*points[0]))
                     out += ["G1 X{:.3f} Y{:.3f} E.1".format(*p) for p in points[1:]]
                 out.append(w["stop"] + label)

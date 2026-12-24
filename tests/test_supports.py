@@ -104,6 +104,13 @@ def test_angles_add_to_the_template_and_fixed_instances_keep_theirs(lab):
     assert close(found[Pose("70", 1)], drawn(BODY, branch(30), 30))
 
 
+@pytest.mark.parametrize("offset", [["0x2"], ["-2.5x-3.5"], ["0x0", "0x22"]])
+def test_offset_of_the_nozzle(lab, offset):
+    """Orca takes it off every coordinate in the G-code. It is 2 mm on the P1S and the X1C."""
+    job = lab({"body": (BODY, branch)}, settings={"extruder_offset": offset})
+    assert close(job.extract([Pose("70", 0, 90)])[Pose("70", 0, 90)], drawn(BODY, branch(90), 90))
+
+
 def test_copy_is_rewritten_for_one_plate(lab):
     job = lab({"body": (BODY, branch), "pin": (PIN, branch)}, turned=20)
     job.project.prints_tower = True
