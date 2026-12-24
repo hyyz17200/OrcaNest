@@ -127,7 +127,7 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 <label for="time_limit">[[Longest search|最长用时]]</label><span class="unit"><input type="number" id="time_limit" value="120" min="1" max="3600" step="any"><i>[[s|秒]]</i></span>
 <label for="avoid_supports" class="support" title="[[Slices a copy in the background to get the real outline of the support|在后台切一次工程副本，取得支撑的真实轮廓]]">[[Keep clear of supports|避让支撑]]</label><input type="checkbox" id="avoid_supports" class="support" checked>
 <label for="hold" class="support" title="[[Otherwise they turn in steps of 90° only|不勾选时也只按 90° 的倍数转]]">[[Do not rotate parts with support|带支撑的零件不旋转]]</label><input type="checkbox" id="hold" class="support">
-<label for="avoid_prime_tower" class="tower">[[Keep clear of prime tower|避让擦料塔]]</label><input type="checkbox" id="avoid_prime_tower" class="tower">
+<label for="avoid_prime_tower" class="tower">[[Keep clear of prime tower|避让擦拭塔]]</label><input type="checkbox" id="avoid_prime_tower" class="tower">
 <label for="extras" title="[[Extra room around single parts, on top of the spacing. Brims get no room by default, and Orca merges those that meet.|给个别零件多留一圈，叠加在间距之外。默认不为 Brim 留位置，相遇时由 Orca 合并。]]">[[Extra room per part|按零件单独预留]]</label><input type="checkbox" id="extras">
 <details id="logs"><summary>[[Log|日志]]</summary><pre id="log"></pre></details>
 </div></details>
