@@ -19,19 +19,23 @@ _dll_handle = None
 
 @contextmanager
 def quiet_imports():
-    """Import modules without two steps that Orca would ask the user to allow.
+    """Import modules without three steps that Orca would ask the user to allow.
 
     Python writes its bytecode cache through file handles, and Orca cannot see
-    which files those are. Shapely wants to know the operating system, for which
-    Python on Windows also looks up the computer's name: network access to Orca.
+    which files those are. Shapely wants to know the operating system. On Windows,
+    Python also looks up the computer's name for that, network access to Orca, and
+    runs a command if the system service that it asks first does not answer.
     """
-    write, node, known = sys.dont_write_bytecode, platform._node, platform._uname_cache
+    write, known = sys.dont_write_bytecode, platform._uname_cache
     sys.dont_write_bytecode = True
-    platform._node = lambda default="": default
+    if sys.platform == "win32":
+        v = sys.getwindowsversion()
+        platform._uname_cache = platform.uname_result(
+            "Windows", "", str(v.major), f"{v.major}.{v.minor}.{v.build}", os.environ.get("PROCESSOR_ARCHITECTURE", ""))
     try:
         yield
     finally:
-        sys.dont_write_bytecode, platform._node, platform._uname_cache = write, node, known
+        sys.dont_write_bytecode, platform._uname_cache = write, known
 
 
 def import_packingsolver():

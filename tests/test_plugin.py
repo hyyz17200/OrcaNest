@@ -275,13 +275,16 @@ def test_plugin_registration_and_flow(plugin_mod):
 
 
 def test_loading_asks_the_user_nothing(tmp_path):
-    """Orca would ask about files opened by handle, and about the computer's name as network access."""
+    """Orca would ask about files opened by handle, the computer's name as network access, and other programs."""
     code = """
 import platform, sys
 from orcanest._compat import import_packingsolver, quiet_imports
 asked = []
-sys.addaudithook(lambda event, args: asked.append((event, args)) if event.startswith("socket")
+sys.addaudithook(lambda event, args: asked.append((event, args)) if event.startswith(("socket", "subprocess"))
                  or event == "open" and isinstance(args[0], int) else None)
+def no_answer(*args):       # Windows has a service for questions about the system. It may be off or too slow.
+    raise OSError
+platform._wmi_query = no_answer
 with quiet_imports():
     from orcanest import orca_bridge, session
     import_packingsolver()
