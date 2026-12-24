@@ -1,25 +1,39 @@
 # Publishes the wheel attached to a GitHub release to Orca Cloud.
 # Attach the wheel before publishing the release; pre-releases are skipped.
+# Nothing is published if a test fails or the wheel has another version than the tag.
 # Guide: https://cloud.orcaslicer.com/wiki/#publish-from-github
 name: Publish to OrcaCloud
 on:
   release:
     types: [published]
 permissions:
-  id-token: write
   contents: read
 env:
   # Not a secret: Orca Cloud only accepts runs from the connected repository.
   PUBLISH_URL: "https://api.orcaslicer.com/api/v1/plugin-publish/plugins/44ce126e-4428-4aae-96f3-5c157a8573c9/releases"
 jobs:
-  publish:
+  test:
     if: ${{ !github.event.release.prerelease }}
+    uses: ./.github/workflows/tests.yml
+  publish:
+    needs: test
     runs-on: ubuntu-latest
+    permissions:
+      id-token: write  # The tests run code from PyPI and must not have it.
+      contents: read
     steps:
       - name: Download wheel from the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern "*.whl" --dir upload
+      - name: Compare the version of the wheel with the tag
+        run: |
+          expected="orcanest-${GITHUB_REF_NAME#v}-py3-none-any.whl"
+          found="$(ls upload)"
+          if [ "$found" != "$expected" ]; then
+            echo "Expected $expected, found $found" >&2
+            exit 1
+          fi
       - name: Publish release to OrcaCloud
         run: |
           set -euo pipefail

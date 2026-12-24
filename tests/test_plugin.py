@@ -216,7 +216,7 @@ def opened(plugin_mod):
     pkg, reg = plugin_mod
     assert pkg.OrcaNestPlugin in reg["plugins"]
     pkg.OrcaNestPlugin().register_capabilities()
-    assert reg["perms"] == {"threading": True, "tools": True, "process": [sys.executable]}
+    assert reg["perms"] == {"threading": True, "tools": True, "process": [pkg._compat.program()]}
     assert reg["caps"] == [pkg.OrcaNestScript]
     cap = pkg.OrcaNestScript()
     return cap, open_window(cap, reg), reg

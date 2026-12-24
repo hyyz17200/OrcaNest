@@ -1,0 +1,32 @@
+# Runs the tests for every push and before each release. Once a week it also takes the newest
+# versions of the libraries, to see whether the limits in pyproject.toml can go up.
+name: Tests
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+        libraries: ${{ fromJSON(contains(fromJSON('["schedule", "workflow_dispatch"]'), github.event_name) && '["tested", "newest"]' || '["tested"]') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"  # as in OrcaSlicer
+      - run: pip install -r requirements-dev.txt
+      - if: matrix.libraries == 'newest'
+        run: pip install --upgrade numpy shapely packingsolver
+      - run: pip list
+      - run: python -m pytest

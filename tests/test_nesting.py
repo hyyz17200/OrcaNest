@@ -14,12 +14,12 @@ from conftest import star_points
 def test_stars_interlock_beyond_convex_hull():
     star = Polygon(star_points())
     bed = box(0, 0, 160, 160)
-    params = NestParams(max_count=60, spacing=2.0, margin=3.0, time_limit=15)
+    params = NestParams(max_count=60, spacing=2.0, margin=3.0, time_limit=5)
     res = nest(star, bed, params)
     rep = validator.check(star, res.placements, bed, 2.0, 3.0)
     assert rep.ok, rep.violations
     # the convex hull (pentagon) of this star cannot exceed this count on the same bed
-    hull = nest(star.convex_hull, bed, NestParams(60, 2.0, 3.0, 10, 0)).placements
+    hull = nest(star.convex_hull, bed, NestParams(60, 2.0, 3.0, 4, 0)).placements
     assert len(res.placements) > len(hull)
 
 
