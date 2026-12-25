@@ -255,7 +255,11 @@ class Session:
         # JS sorts numeric object keys. Use the same order as the displayed rows.
         recipe = {oid: recipe[oid] for oid in self.project.objects if oid in recipe}
         p.margin = clearance.margin(self.project, recipe, extras, p.margin)
-        limit = min(self.project.capacity(oid) // q for oid, q in recipe.items())
+        keep = params.get("keep") is True      # all parts on the plate stay, and the recipe is added to them
+        if keep:
+            for oid in recipe:
+                self.project.check_growth(oid)
+        limit = min(self.project.capacity(oid, keep) // q for oid, q in recipe.items())
         if not limit:
             raise ValueError(tr("Orca allows up to 1000 instances per object.", "实例数量超出 Orca 每个模型 1000 个的上限"))
         # Support is generated anew for every rotation. Quarter turns cover most needs.
@@ -264,7 +268,7 @@ class Session:
         angles = {oid: turns for oid in recipe if oid in self.project.supported}
         avoid_supports = params.get("avoid_supports", True) is not False
         poses = [Pose(oid, 0, angle) for oid in angles for angle in turns]
-        poses += [Pose(oid, i) for oid in self.project.supported if oid not in recipe
+        poses += [Pose(oid, i) for oid in self.project.supported if keep or oid not in recipe
                   for i, item in enumerate(self.project.objects[oid].items) if item.printable]
         keys = {pose: self.project.outline_key(pose) for pose in poses} if avoid_supports else {}
         self.request = (recipe, deepcopy(params))
@@ -272,7 +276,7 @@ class Session:
         with self._inspect_lock:
             self._next_inspection = None
         avoid_tower = bool(params.get("avoid_prime_tower", self.project.avoid_prime_tower))
-        work = recipe, replace(p, max_count=min(limit, p.max_count)), avoid_tower, extras, angles, keys
+        work = recipe, replace(p, max_count=min(limit, p.max_count)), avoid_tower, extras, angles, keys, keep
         if self.outlines.keys() >= set(keys.values()):
             self._spawn(self._run, *work)
         else:
@@ -312,19 +316,21 @@ class Session:
             f"Support outlines · {len(missing)} poses · {copy.slices} slices · {time.time() - started:.1f} s",
             f"支撑轮廓 · {len(missing)} 个朝向 · 切片 {copy.slices} 次 · 用时 {time.time() - started:.1f} 秒")})
 
-    def _clipped(self, recipe, outlines) -> list[str]:
+    def _clipped(self, angles, outlines, keep) -> list[str]:
         notes = []
         for pose, outline in outlines.items():
             if outline.clipped:
                 name = self.project.objects[pose.oid].name
-                notes.append(tr(f"{name} · Turned by {pose.angle}° it does not fit on the bed with its support, so this rotation is not used.",
-                                f"「{name}」转 {pose.angle}° 后连同支撑放不进热床，未使用这个方向") if pose.oid in recipe else
-                             tr(f"{name} · Its support reaches the edge of the bed. Check it after slicing.",
-                                f"「{name}」的支撑碰到了热床边缘，请在切片后核对"))
+                if pose.item == 0 and pose.angle in angles.get(pose.oid, ()):
+                    notes.append(tr(f"{name} · Turned by {pose.angle}° it does not fit on the bed with its support, so this rotation is not used.",
+                                    f"「{name}」转 {pose.angle}° 后连同支撑放不进热床，未使用这个方向"))
+                if pose.angle == 0 and (keep or pose.oid not in angles):
+                    notes.append(tr(f"{name} · Its support reaches the edge of the bed. Check it after slicing.",
+                                    f"「{name}」的支撑碰到了热床边缘，请在切片后核对"))
         return list(dict.fromkeys(notes))
 
     def _run(self, recipe, params: NestParams, avoid_tower: bool, extras: dict[str, float], angles: dict, keys: dict,
-             folder=None):
+             keep: bool, folder=None):
         self.post({"type": "status", "state": "busy", "text": tr("Preparing layout…", "正在准备排版…")})
         if folder is not None:
             with folder:
@@ -333,12 +339,12 @@ class Session:
         outlines = {pose: self.outlines[key] for pose, key in keys.items()}
         while len(self.outlines) > 1000:
             self.outlines.pop(next(iter(self.outlines)))
-        self.notes = self._clipped(recipe, outlines)
+        self.notes = self._clipped(angles, outlines, keep)
         if params.margin > (chosen := parse_params(self.request[1]).margin):
             self.notes.append(tr(f"Margin {params.margin:g} mm instead of {chosen:g} mm, to keep the skirt on the bed.",
                                  f"边距按 {params.margin:g} mm 计算，否则裙边会超出热床"))
         job = pipeline.prepare(self.project, recipe, avoid_prime_tower=avoid_tower, projections=self.projections,
-                               clearances=extras, angles=angles, outlines=outlines)
+                               clearances=extras, angles=angles, outlines=outlines, keep=keep)
         self._post_template(job, params)
 
         def progress(placements):
@@ -389,6 +395,8 @@ class Session:
         quantity = count_text(res.count)
         if sum(res.job.quantities) > 1:
             quantity = count_text(res.sets, sets=True) + tr(" · ", "，共 ") + quantity
+        if kept := res.job.kept:
+            quantity = tr(f"{kept} kept + {quantity} added", f"保留 {kept} 件 + 新增 {quantity}")
         return quantity
 
     @staticmethod
@@ -405,12 +413,12 @@ class Session:
                 or parse_params(self.request[1]).max_count == limit < _MOST):
             return ""
         reached = count_text(limit, sets=per_set > 1)
-        return tr(f"Stopped at {reached}. Orca allows up to 1000 instances per object.",
-                  f"已排到 {reached}，达到 Orca 每个模型 1000 个实例的上限")
+        return tr(f"Stopped {'after adding' if res.job.kept else 'at'} {reached}. Orca allows up to 1000 instances per object.",
+                  f"已{'新增' if res.job.kept else '排到'} {reached}，达到 Orca 每个模型 1000 个实例的上限")
 
     def _post_template(self, job, params: NestParams):
         self.post({"type": "preview", "svg": pipeline.preview_template(job, params),
-                   "limit": params.time_limit, "ids": list(job.ids),
+                   "limit": params.time_limit, "ids": list(job.ids), "kept": job.kept,
                    "turned": [bool(fp.outlines) for fp in job.footprints]})
 
     def _post_result(self, res):

@@ -239,7 +239,8 @@ class Window:
         wait_for_main_window(orca.host)
         change = apply(orca.host, self.rows, self.plan)
         link = UndoLink(self.capability, change)
-        text = tr(f"OrcaNest: applied {count_text(change.count)}", f"OrcaNest：已排入 {count_text(change.count)}")
+        text = (tr(f"OrcaNest: added {count_text(change.count)}", f"OrcaNest：已新增 {count_text(change.count)}") if self.session.result.job.kept
+                else tr(f"OrcaNest: applied {count_text(change.count)}", f"OrcaNest：已排入 {count_text(change.count)}"))
         warning = False
         if self.slice:
             # The layout is in place whatever becomes of the slice.

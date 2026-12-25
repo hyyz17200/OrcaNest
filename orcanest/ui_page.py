@@ -125,6 +125,7 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 </div>
 <details id="more"><summary id="summary">[[Advanced|高级]]</summary><div>
 <label for="time_limit">[[Longest search|最长用时]]</label><span class="unit"><input type="number" id="time_limit" value="120" min="1" max="3600" step="any"><i>[[s|秒]]</i></span>
+<label for="keep" title="[[Nothing on the plate moves. More of the ticked parts are added around it. Per set and Limit only count those.|盘上的零件都不动，只在空位里添加勾选的零件。「每套」和「上限」只算新增的]]">[[Keep the current layout, only fill the gaps|保留当前排列，只补空位]]</label><input type="checkbox" id="keep">
 <label for="avoid_supports" class="support" title="[[Slices a copy in the background to get the real outline of the support|在后台切一次工程副本，取得支撑的真实轮廓]]">[[Keep clear of supports|避让支撑]]</label><input type="checkbox" id="avoid_supports" class="support" checked>
 <label for="hold" class="support" title="[[Otherwise they turn in steps of 90° only|不勾选时也只按 90° 的倍数转]]">[[Do not rotate parts with support|带支撑的零件不旋转]]</label><input type="checkbox" id="hold" class="support">
 <label for="avoid_prime_tower" class="tower">[[Keep clear of prime tower|避让擦拭塔]]</label><input type="checkbox" id="avoid_prime_tower" class="tower">
@@ -150,6 +151,7 @@ const send = m => window.orca && window.orca.postMessage(m);
 const fields=['max_count','spacing','margin','time_limit','rotation_step'], switches=['avoid_supports','hold'];
 const grey='#88939d', palette=['#39b7a1','#f3ad60','#91a7fa','#e87f9a','#a6c95e','#c798e9'];
 let rows=[],original=null,active=[],turned=[],busy=false,haveResult=false,stopping=false,tower=false;
+let earlier=[],kept=0;
 let timer,frame,pending,inspectTimer,sizeTimer,revision=0,maxClearance,note='',slice=true;
 let column=0,side=300,bed=0,ratio=1,natural=0,longest=0;
 function showStatus(text,err=false){ $('status').textContent=text; $('status').className=err?'err':''; }
@@ -256,7 +258,7 @@ function editExtras(list){
   resetResult();
 }
 function request(type){
-  const params={avoid_prime_tower:$('avoid_prime_tower').checked,avoid_supports:$('avoid_supports').checked,hold:$('hold').checked,
+  const params={keep:$('keep').checked,avoid_prime_tower:$('avoid_prime_tower').checked,avoid_supports:$('avoid_supports').checked,hold:$('hold').checked,
                 clearances:extraValues(rows.filter(r=>r.printable))};
   for(const k of fields) params[k]=$(k).value;
   return {type,params,recipe:Object.fromEntries(selected().map(r=>[r.id,Number(r.qty.value)]))};
@@ -284,9 +286,10 @@ function refresh(){
   $('apply').hidden=$('applySlice').hidden=busy || !haveResult;
   $('apply').disabled=$('applySlice').disabled=!valid;
   $('apply').classList.toggle('primary',!slice); $('applySlice').classList.toggle('primary',slice);
-  for(const k of [...fields,...switches,'extras']) $(k).disabled=busy;
+  for(const k of [...fields,...switches,'extras','keep']) $(k).disabled=busy;
   $('avoid_prime_tower').disabled=busy || !tower;
   const changed=[];
+  if($('keep').checked) changed.push('[[current layout stays|保留当前排列]]');
   if(Number($('time_limit').value)!==120) changed.push($('time_limit').value+'[[ s| 秒]]');
   if(rows.some(r=>r.support)){
     if(!$('avoid_supports').checked) changed.push('[[supports ignored|不避让支撑]]');
@@ -310,7 +313,7 @@ const partsText=n=>n+(n===1?'[[ part| 件]]':'[[ parts| 件]]');
 function flag(text='',title=''){ $('flag').textContent=text; $('flag').title=title; $('flag').hidden=!text; }
 function totals(sets){
   for(const r of rows){
-    const n=sets===undefined || !r.check.checked?r.instances:sets*r.qty.value;
+    const n=sets===undefined || !r.check.checked?r.instances:(kept?r.instances:0)+sets*r.qty.value;
     r.total.textContent=n; r.total.classList.toggle('new',n!==r.instances);
     r.total.title=n===r.instances?'':'[[Now |原来 ]]'+r.instances+'[[| 件]]';
   }
@@ -337,7 +340,7 @@ function resetResult(){
     if(t) t.style.display=$('avoid_prime_tower').checked?'':'none';
     totals();
     $('count').textContent=partsText(rows.reduce((n,r)=>n+r.instances,0));
-    showStatus(!selected().length?'[[Tick at least one part|请至少勾选一个零件]]':'[[Current plate|当前盘]]');
+    showStatus(!selected().length?($('keep').checked?'[[Tick the parts to add|请勾选要添加的零件]]':'[[Tick at least one part|请至少勾选一个零件]]'):'[[Current plate|当前盘]]');
     inspectPlate();
   }
   refresh();
@@ -356,8 +359,9 @@ function draw(poses){
     item.setAttribute('color',active[index].colour);
     item.setAttribute('transform','translate('+x+' '+(-y)+') rotate('+(-angle)+')');
   });
-  const sets=poses.length/each();
-  $('count').textContent=(each()===1?'':sets+(sets===1?'[[ set · | 套 · ]]':'[[ sets · | 套 · ]]'))+partsText(poses.length);
+  const sets=poses.length/each(), added=poses.length;
+  $('count').textContent=(each()===1?'':sets+(sets===1?'[[ set · | 套 · ]]':'[[ sets · | 套 · ]]'))+
+    (kept?'[[|保留 ]]'+kept+'[[ kept + | + 新增 ]]'+added+'[[ added = | = ]]':'')+partsText(kept+added);
   totals(sets);
 }
 $('ones').onclick=()=>{for(const r of selected())r.qty.value=1;resetResult()};
@@ -377,6 +381,16 @@ $('extras').onchange=()=>{
 };
 $('askClear').onclick=()=>{ const list=unsure(); for(const r of list) r.extra.value=0; editExtras(list); };
 $('askKeep').onclick=()=>editExtras(unsure());
+$('keep').onchange=()=>{
+  // The ticks now say what to add. What is on the plate gives no ratio for that.
+  const list=rows.filter(r=>r.eligible), on=$('keep').checked;
+  if(on) earlier=list.map(r=>[r,r.check.checked,r.qty.value]);
+  for(const [r,ticked,quantity] of earlier){
+    r.check.checked=on?list.length===1:ticked;
+    r.qty.value=on?1:quantity;
+  }
+  resetResult();
+};
 for(const k of [...fields,...switches,'avoid_prime_tower']) $(k).oninput=()=>{
   if(k!=='avoid_prime_tower') send({type:'preferences',params:{[k]:switches.includes(k)?$(k).checked:$(k).value}});
   resetResult();
@@ -427,6 +441,7 @@ function onMsg(m){
   case 'restore':
     setParams(m.params);
     $('avoid_prime_tower').checked=!!m.params.avoid_prime_tower;
+    if(m.params.keep) $('keep').click();
     for(const r of rows){
       r.check.checked=r.id in m.recipe;
       if(r.check.checked) r.qty.value=m.recipe[r.id];
@@ -451,7 +466,7 @@ function onMsg(m){
     break;
   case 'preview': {
     clearTimeout(inspectTimer);
-    active=m.ids.map(id=>rows.find(r=>r.id===id)); turned=m.turned;
+    active=m.ids.map(id=>rows.find(r=>r.id===id)); turned=m.turned; kept=m.kept;
     $('preview').innerHTML=m.svg; $('count').textContent='–';
     flag($('fixed-conflicts')?'[[Parts that stay put are too close|原位零件距离不足]]':'');
     countUp(s=>'[[Optimizing|优化中]] · '+s+' / '+m.limit+'[[ s| 秒]]',m.limit);
@@ -465,7 +480,7 @@ function onMsg(m){
     return;
   case 'result':
     endPreview(); haveResult=m.valid && m.count>0;draw(m.poses);
-    note=haveResult?[m.min_gap===null?'':'[[Gaps ≥ |最小间距 ]]'+m.min_gap.toFixed(2)+' mm','[[margin ≥ |最小边距 ]]'+m.min_edge?.toFixed(2)+' mm',m.elapsed+'[[ s| 秒]]'].filter(Boolean).join(' · ')+(m.cap?'\n'+m.cap:''):'[[No valid layout found|没有找到可用布局]]';
+    note=haveResult?[m.min_gap===null?'':'[[Gaps ≥ |最小间距 ]]'+m.min_gap.toFixed(2)+' mm','[[margin ≥ |最小边距 ]]'+m.min_edge?.toFixed(2)+' mm',m.elapsed+'[[ s| 秒]]'].filter(Boolean).join(' · ')+(m.cap?'\n'+m.cap:''):kept?'[[No room found for more|没有找到能再放一套的空位]]':'[[No valid layout found|没有找到可用布局]]';
     showStatus(note);
     break;
   case 'error':

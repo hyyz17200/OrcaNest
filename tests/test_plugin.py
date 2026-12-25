@@ -100,7 +100,8 @@ def _fake_orca():
     reg["instances"] = [inst]
     obj = NS(id=lambda: 42, name="square", printable=True, instances=lambda: reg["instances"], volumes=lambda: [vol],
              config_keys=lambda: list(reg.get("overrides", {})), config_value=lambda k: reg["overrides"][k],
-             is_fdm_support_painted=lambda: reg.get("painted", False), has_custom_layering=lambda: False)
+             is_fdm_support_painted=lambda: reg.get("painted", False), has_custom_layering=lambda: False,
+             is_cut=lambda: reg.get("cut", False))
     model = NS(current_plate_index=lambda: reg["current"], id=lambda: 1, objects=lambda: [obj])
     items = [dict(index=0, id=55, scale=[1,1,1], mirrored=False, printable=True, offset=[100, 100, 5], rotation_deg=[0, 0, 90])]
     reg["items"] = items
@@ -135,10 +136,18 @@ def _fake_orca():
         assert args["object_id"] == 42 and args["object"] == 0
         if name == "object_set_instances" and reg.get("fail") == "count":
             raise RuntimeError("failure")
+        if name == "object_set_instances" and args["count"] > len(items):
+            if reg.get("cut"):
+                raise RuntimeError("A cut object keeps its number of instances.")
+            if not all(item["printable"] for item in items):
+                raise RuntimeError("Make every instance of the object printable first.")
         reg["history"].append((items, copy.deepcopy(items)))
         if name == "object_set_instances":
             del items[args["count"]:]
-            items.extend(dict(items[0], index=i, id=55+i) for i in range(len(items), args["count"]))
+            for i in range(len(items), args["count"]):      # at the pose of the last one, wherever it is
+                items.append(dict(items[-1], index=i, id=55+i))
+                if plate := reg["other_plates"].get(items[-2]["id"]):
+                    reg["other_plates"][55+i] = plate
             return {"instances": len(items)}
         assert name == "object_transform"
         i = args["instance"]
@@ -148,6 +157,7 @@ def _fake_orca():
             raise RuntimeError("failure")
         assert args["instance_id"] == items[i]["id"]
         items[i].update(offset=args["position"], rotation_deg=args["rotate"])
+        reg["other_plates"].pop(items[i]["id"], None)
         return {"plate": reg["plate"], "offset": args["position"]}
 
     def undo(args):
@@ -957,7 +967,7 @@ def add_model(pkg, reg, oid, name, width, height, positions, other_plate=False, 
              facets_count=lambda: 2, mesh=lambda: mesh, type=lambda: "ModelVolumeType.ModelPart")
     objects.append(NS(id=lambda: oid, name=name, printable=True, instances=lambda: instances,
                       volumes=lambda: [vol], config_keys=lambda: list(overrides or {}), config_value=lambda k: overrides[k],
-                      is_fdm_support_painted=lambda: False, has_custom_layering=lambda: False))
+                      is_fdm_support_painted=lambda: False, has_custom_layering=lambda: False, is_cut=lambda: False))
     model.objects = lambda: objects
 
     def call(action, args):

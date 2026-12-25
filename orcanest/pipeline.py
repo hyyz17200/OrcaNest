@@ -39,6 +39,7 @@ class Job:
     solver_obstacles: list[BaseGeometry] = field(default_factory=list)   # simplified supersets
     obstacle_clearances: tuple[float, ...] = ()
     fixed_models: dict[int, BaseGeometry] = field(default_factory=dict)  # obstacles that include support
+    kept: int = 0       # parts that were on the plate before and stay, if the layout only adds to them
 
     @property
     def footprint(self):
@@ -153,9 +154,10 @@ def bed_obstacles(bed: Bed, avoid_prime_tower: bool) -> list[BaseGeometry]:
 def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[float, float] | None = None,
             bed: Bed | None = None, avoid_prime_tower: bool = True,
             projections: Projections | None = None, clearances: dict[str, float] | None = None,
-            angles: dict[str, tuple[int, ...]] | None = None, outlines: dict[Pose, Outline] | None = None) -> Job:
+            angles: dict[str, tuple[int, ...]] | None = None, outlines: dict[Pose, Outline] | None = None,
+            keep: bool = False) -> Job:
     """``angles`` restricts an object's rotations. ``outlines`` holds its support for each of them,
-    and for every fixed instance."""
+    and for every fixed instance. With ``keep`` all instances are fixed, and the job only adds to them."""
     recipe = {object_id: 1} if isinstance(object_id, str) else object_id
     if not recipe or any(type(q) is not int or q < 1 for q in recipe.values()):
         raise ValueError(tr("Use positive whole numbers for all quantities.", "请为参与排版的零件设置正整数用量"))
@@ -184,7 +186,7 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
     obstacle_clearances = [0.0] * first_fixed
     fixed_models = {}
     for oid, o in project.objects.items():
-        if oid in recipe:
+        if oid in recipe and not keep:
             continue
         for i, item in enumerate(o.items):
             if item.printable:
@@ -205,7 +207,8 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
                                             max_vertices=60)
                   for o, r in zip(obstacles, obstacle_clearances)]
     return Job(project, tuple(recipe), tuple(recipe.values()), tuple(footprints), bed, obstacles, solver_obs,
-               tuple(obstacle_clearances), fixed_models)
+               tuple(obstacle_clearances), fixed_models,
+               sum(item.printable for o in project.objects.values() for item in o.items) if keep else 0)
 
 
 def _choices(footprints) -> list[Choice]:
@@ -241,6 +244,19 @@ def _middle(job: Job, params: NestParams, placements: list[Placement]) -> tuple[
             [replace(p, x=p.x + move.x, y=p.y + move.y) for p in placements])
 
 
+def _gap_to_kept(job: Job, placements: list[Placement]) -> float:
+    """The smallest net distance between added and kept parts."""
+    kept, extras = job.obstacles[job.fixed_start:], job.obstacle_clearances[job.fixed_start:]
+    tree, gap = shapely.STRtree(kept), float("inf")
+    for p in placements:
+        fp = job.footprints[p.part]
+        shape, near = geo.place(fp.at(p.angle), p.angle, p.x, p.y), range(len(kept))
+        if gap < float("inf"):
+            near = tree.query(shape, predicate="dwithin", distance=gap + fp.clearance + max(extras))
+        gap = min([gap, *(shape.distance(kept[k]) - fp.clearance - extras[k] for k in near)])
+    return gap
+
+
 def run(job: Job, params: NestParams,
         on_progress: Callable[[int, float, str], None] | None = None,
         cancel: threading.Event | None = None,
@@ -269,6 +285,8 @@ def run(job: Job, params: NestParams,
         if found.ok:
             placements, report = group, found
             break
+    if job.kept and placements:
+        report.min_gap = min(report.min_gap, _gap_to_kept(job, placements))
     return JobResult(job, params, placements, report, len(res.placements), time.time() - t0,
                      res.history, res.log, res.area_sets)
 

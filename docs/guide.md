@@ -8,7 +8,7 @@ For installation and a quick start, see the [README](../README.md).
 
 1. Open the plate, set up orientation, material and print settings, then open OrcaNest. There is no need to select a model or save the project first. Orca's main window takes no input while the OrcaNest window is open.
 2. **Check the parts.** All copies of an object share one row, with the first copy on the plate as the template. The parts that make up an object move together. **Per set** starts with the simplest ratio of what is on the plate, and is hidden when there is only one kind of part. The box in front of a name has the colour that the part has in the preview.
-   - Parts you untick stay where they are, and the layout goes around them.
+   - Parts you untick stay where they are, and the layout goes around them. To keep all parts and only add more, see [Keep the current layout](#keep-the-current-layout).
    - Greyed-out parts cannot be arranged. The copies on this plate must be printable, and all copies must have the same scale and mirroring.
    - Parts with a **support** tag [keep clear of their supports](#supports).
 3. **Click Optimize.** The preview updates whenever more complete sets fit. You can stop at any time. At the end, OrcaNest checks the original outlines, drops parts that conflict and keeps only complete sets, so there can be slightly fewer parts than during the search. The search is time-limited and does not guarantee the best possible layout.
@@ -28,6 +28,7 @@ Optimize again after changing parts or settings. If you close the window without
 | Rotate | Allowed angles, starting from the template's current direction | Free |
 | Limit | Most parts or sets to place. Leave it empty to fill the plate | None |
 | Advanced → Longest search | Search time. It ends earlier when the limit is reached or you click **Stop** | 120 s |
+| Advanced → Keep the current layout, only fill the gaps | [Moves nothing](#keep-the-current-layout) and adds more parts around what is there | Off |
 
 **Rotate** offers Free, 45° steps, 90° steps, 0° / 180° and Off. Supports change with the angle, and each direction has to be sliced on its own. Parts with supports therefore only turn in multiples of 90°. To keep them as they are, tick **Do not rotate parts with support** under **Advanced**. To place a long part diagonally, turn it by 45° in Orca before you open OrcaNest.
 
@@ -35,11 +36,29 @@ Optimize again after changing parts or settings. If you close the window without
 
 **Small batches.** When a limit leaves room on the plate, OrcaNest takes about 5 s more to pull the parts together in the middle of the bed. A full plate is centred as a whole. If a fixed part, the prime tower or an excluded area is in the way, the parts stop as close to the middle as they can.
 
+### Keep the current layout
+
+Tick **Keep the current layout, only fill the gaps** under **Advanced** if you placed parts by hand and only want more of them in the free space.
+
+- **All parts on the plate stay** exactly as they are, ticked or not. The new ones keep clear of their real outlines, supports and extra room.
+- **The ticks say which parts to add.** If the plate has several kinds of parts, the option clears all ticks so that you can choose, and starts with one of each per set. When you turn it off, your earlier ticks and numbers come back.
+- **Limit** and **Per set** only count the added parts.
+- **Parts that are already too close** to each other or to the edge get the usual red marks. They do not stop the search and are not moved. New parts keep the full spacing and margin, to these parts as well.
+- **The result** shows both numbers, such as 18 kept + 8 added = 26 parts. **Apply** only adds copies, and **Undo layout** removes them again. The smallest gap includes the one between added and kept parts.
+- **All copies of the part must be printable**, also those on other plates. Otherwise Orca adds none, and OrcaNest says so before the search.
+- The option is off again the next time you open the window.
+
+Limits:
+
+- An object that consists of many internal parts is a single row and moves as one. If your whole layout is one such object, split it in Orca first, or put a separate single part beside it and tick only that.
+- Added parts do not use holes inside kept parts.
+- Orca adds no copies of a cut object that is still linked to its other pieces, such as one cut with connectors. OrcaNest says so before the search.
+
 ### Window
 
 - Drag the divider between the list and the preview to change the width. Double-click it to go back to automatic, which follows the length of the part names.
 - The taller the window, the more rows the list shows.
-- OrcaNest remembers the size of the window, the width of the list and the settings. Whether to keep clear of the prime tower is decided anew for each plate.
+- OrcaNest remembers the size of the window, the width of the list and the settings. Whether to keep clear of the prime tower is decided anew for each plate, and **Keep the current layout** always starts off.
 - Red marks in the preview show where parts on the current plate overlap, leave the bed or are too close. They appear before you optimize, up to 150 of them.
 
 ### Supports

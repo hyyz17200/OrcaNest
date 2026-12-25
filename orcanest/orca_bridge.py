@@ -237,6 +237,7 @@ class LiveProject(Scene):
         self.meshes = {}
         self.targets = set()
         self.rotations = {}
+        self.cut = set()      # objects that Orca still links to the other pieces of a cut
         self.supported = {}   # objects printed with support or raft: their fingerprints
         self.rows = rows
         self.filaments = set(plate.changes)
@@ -279,6 +280,8 @@ class LiveProject(Scene):
             if not info.components:
                 continue
             self.objects[oid] = info
+            if obj.is_cut():
+                self.cut.add(oid)
             if has_support(self.object_settings.get(oid, {})):
                 presets = presets or _preset_values(host)
                 self.supported[oid] = _fingerprint(obj, row, presets)
@@ -311,7 +314,8 @@ class LiveProject(Scene):
         """Whether a layout computed for one reading of the project still fits the other."""
         # The signature holds mesh IDs and sizes only. The user may have edited
         # a mesh in place since, so compare the vertices too.
-        return ((self.stamp, self.plate, self.rows, self.supported) == (other.stamp, other.plate, other.rows, other.supported)
+        return ((self.stamp, self.plate, self.rows, self.cut, self.supported)
+                == (other.stamp, other.plate, other.rows, other.cut, other.supported)
                 and self.bed() == other.bed()
                 and None not in self.supported.values()
                 and self.meshes.keys() == other.meshes.keys()
@@ -348,8 +352,23 @@ class LiveProject(Scene):
     def _mesh(self, path, objectid):
         return self.meshes[objectid]
 
-    def capacity(self, oid):
-        return 1000 - len(self.rows[oid]["instances"]) + len(self.objects[oid].items)
+    def capacity(self, oid, keep=False):
+        """How many instances a layout may have here. With ``keep`` those on this plate stay and count as well."""
+        return 1000 - len(self.rows[oid]["instances"]) + (0 if keep else len(self.objects[oid].items))
+
+    def check_growth(self, oid):
+        """Orca only adds instances to an object if all it has are printable, on every plate, and no cut ties it to others."""
+        name, instances = self.objects[oid].name, self.rows[oid]["instances"]
+        if oid in self.cut:
+            raise ValueError(tr(f"{name} · Orca cannot add copies of this part, because it was cut and is still linked to its other pieces.",
+                                f"「{name}」是切割出来的零件，与其他部分仍有关联，Orca 不能新增它的副本。"))
+        for n in sorted(instances):
+            plate, data = instances[n]
+            if not data["printable"]:
+                where = tr(f"on plate {plate + 1}", f"在第 {plate + 1} 盘") if plate >= 0 else tr("outside all plates", "在所有盘之外")
+                raise ValueError(tr(f"{name} · A copy {where} is not printable. Orca only adds copies when all copies of the part are printable. "
+                                    "Make it printable or delete it, then open OrcaNest again.",
+                                    f"「{name}」有一个副本不可打印，{where}。所有副本都可打印时，Orca 才能新增。请把它设为可打印或删除，再重新打开 OrcaNest。"))
 
     def plan(self, host, result):
         """Preflight every object before closing the window or issuing any write."""
@@ -366,12 +385,12 @@ class LiveProject(Scene):
             if len(group) != q * result.sets:
                 raise ValueError(tr("Part counts do not match the number of complete sets.", "零件数量与完整套数不符"))
             try:
-                plans.append(self._plan_object(oid, group))
+                plans.append(self._plan_object(oid, group, bool(result.job.kept)))
             except ValueError as exc:
                 raise ValueError(f"{self.objects[oid].name} · {exc}") from exc
         return plans
 
-    def _plan_object(self, oid, placements):
+    def _plan_object(self, oid, placements, keep):
         rx, ry, rz = self.rotations[oid]
         z = float(self.objects[oid].items[0].transform[2, 3])
         dx, dy = self.plate.shift
@@ -380,7 +399,8 @@ class LiveProject(Scene):
         if not np.isfinite(poses).all():
             raise ValueError(tr("Invalid layout coordinates.", "排版坐标无效"))
         instances = self.rows[oid]["instances"]
-        local = sorted(n for n, (plate, _) in instances.items() if plate == self.plate.index)
+        # The instances to move. All others stay as they are, and new ones follow at the end.
+        local = [] if keep else sorted(n for n, (plate, _) in instances.items() if plate == self.plate.index)
         total = len(instances) - len(local) + len(poses)
         if total > 1000:
             raise ValueError(tr(f"Orca allows 1000 instances per object. This plate can hold up to {1000 - len(instances) + len(local)}.", f"Orca 每个模型最多 1000 个实例，本盘最多可排 {1000 - len(instances) + len(local)} 个"))
@@ -405,10 +425,9 @@ def rotation_matrix(degrees):
 def _verify_object(row, before, plan):
     oid, poses, selected, indices, total = plan
     actual = row["instances"]
-    if len(actual) != total or any(actual.get(n) != entry for n, entry in before.items()
-                                   if entry[0] != selected.index):
-        raise RuntimeError(tr("Instance count or instances on other plates changed unexpectedly.", "实例数量或其他盘的实例回读与原工程不符"))
-    base = before[indices[0]][1]
+    if len(actual) != total or any(actual.get(n) != entry for n, entry in before.items() if n < total and n not in indices):
+        raise RuntimeError(tr("The instance count or instances that stay changed unexpectedly.", "实例数量或保持不动的实例回读与原工程不符"))
+    base = before[0][1]     # all instances share scale and mirroring
     for n, (position, rotation) in zip(indices, poses):
         plate, data = actual[n]
         if (plate != selected.index or data["mirrored"] != base["mirrored"] or not data["printable"]
