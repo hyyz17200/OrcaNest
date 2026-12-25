@@ -104,3 +104,13 @@ def test_tiled_footprint_matches_plain_union(closed):
     assert max(sizes) <= 200 and sum(sizes) > 1000      # never a polygon for every triangle at once
     assert tiled.is_valid
     assert tiled.symmetric_difference(plain).area < 1e-3
+
+
+def test_parts_are_turned_upright_only_if_that_helps():
+    bar = Polygon([(0, 0), (40, 0), (40, 6), (10, 6), (10, 15), (0, 15)])
+    for angle in (0, 90, 180, 270, 0.1):
+        assert geo.upright(geo.place(bar, angle, 5, 5)) == 0
+    for angle in (17, 45, 133, 260):
+        askew = geo.place(bar, angle, 5, 5)
+        x0, y0, x1, y1 = geo.place(askew, geo.upright(askew), 0, 0).bounds
+        assert (x1 - x0, y1 - y0) == pytest.approx((40, 15))

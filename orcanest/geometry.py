@@ -167,6 +167,17 @@ def place(g: BaseGeometry, angle_deg: float, x: float, y: float) -> BaseGeometry
     return affinity.translate(affinity.rotate(g, angle_deg, origin=(0.0, 0.0)), x, y)
 
 
+def upright(g: BaseGeometry) -> float:
+    """The rotation that makes the box around ``g`` smallest, long side along X. 0 if that saves next to nothing."""
+    (ax, ay), (bx, by), (cx, cy) = shapely.minimum_rotated_rectangle(g).exterior.coords[:3]
+    sides = (bx - ax, by - ay), (cx - bx, cy - by)
+    x, y = max(sides, key=lambda side: math.hypot(*side))
+    x0, y0, x1, y1 = g.bounds
+    if math.hypot(*sides[0]) * math.hypot(*sides[1]) > .99 * (x1 - x0) * (y1 - y0):
+        return 0.0
+    return -math.degrees(math.atan2(y, x))
+
+
 def reserved(g: BaseGeometry, distance: float) -> BaseGeometry:
     """Round outward offset for nesting and display. Keep the original for distance checks."""
     if distance == 0:

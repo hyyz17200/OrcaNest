@@ -173,6 +173,9 @@ class Nester:
         self.strips = ways(choices, sets[:2])
         self.fillings = ways(choices, sets)
         self.asked = Counter()
+        # Parts that lie askew in the project pack badly in steps of 90 degrees.
+        # The solver gets them upright, if they may be turned by any angle.
+        self.upright = [0.0 if own or len(sets) == 1 else geo.upright(g) for g, own in zip(choices[0].parts, choices[0].angles)]
         self.obstacles = obstacles or []
         self.on_progress = on_progress
         self.on_layout = on_layout
@@ -210,7 +213,7 @@ class Nester:
     def sets(self) -> int:
         return len(self.best) // self.per_set
 
-    def _shape(self, part: BaseGeometry, turn: int) -> list:
+    def _shape(self, part: BaseGeometry, turn: float) -> list:
         key = id(part), turn
         if key not in self.shapes:
             self.shapes[key] = [_shape_with_holes(self.ir, p) for p in geo.polygons(geo.place(part, turn, 0, 0))]
@@ -250,7 +253,7 @@ class Nester:
 
     def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None, turn: int = 0):
         """``aspect`` is the height / width of a box to keep small, away from the bed and its obstacles.
-        The solver gets all parts turned by ``turn``."""
+        The solver gets all parts turned by ``turn``, and ``_items`` needs to know that."""
         ir = self.ir
         b = ir.InstanceBuilder()
         b.set_objective(objective)
@@ -261,8 +264,8 @@ class Nester:
             for poly in geo.polygons(ob):
                 did = b.add_defect(bid, 0, _shape_with_holes(self.ir, Polygon(poly.exterior)))
                 b.set_item_defect_minimum_spacing(bid, did, self.params.spacing + SAFETY)
-        for part, own, quantity in zip(way.choice.parts, way.choice.angles, self.quantities):
-            items = [ir.ItemShape(s) for s in self._shape(part, turn)]
+        for part, own, quantity, upright in zip(way.choice.parts, way.choice.angles, self.quantities, self.upright):
+            items = [ir.ItemShape(s) for s in self._shape(part, turn + upright)]
             # In partial knapsack solutions avoid favouring tiny parts by count.
             profit = part.area if len(self.quantities) > 1 else 1.0
             b.add_item_type(items if len(items) > 1 else items[0],
@@ -312,11 +315,11 @@ class Nester:
                 raise e
             self._note(f"solver error: {str(e)[-120:]}")    # solver-internal geometry failure: skip this config
 
-    @staticmethod
-    def _items(solution, turn: int = 0) -> list[Placement]:
+    def _items(self, solution, turn: int = 0) -> list[Placement]:
         if solution.number_of_bins() == 0:
             return []
-        return [Placement((float(it.angle) + turn) % 360.0, float(it.bl_corner.x), float(it.bl_corner.y), int(it.item_type_id))
+        return [Placement((float(it.angle) + turn + self.upright[int(it.item_type_id)]) % 360.0,
+                          float(it.bl_corner.x), float(it.bl_corner.y), int(it.item_type_id))
                 for it in solution.bin(0).items]
 
     # -------------------------------------------------------------- phases

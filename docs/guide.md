@@ -128,7 +128,7 @@ python -m orcanest project.3mf --list      # list the object IDs
 | `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
 | `tower.py` / `nozzles.py` | Works out the size and place of the prime tower, and which part of the bed the nozzles in use reach |
 | `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
-| `nesting.py` | Asks the solver whether a certain number of parts or sets fits on the bed, and goes on to one more until the time is up. Short knapsack and strip searches help out. Only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
+| `nesting.py` | Puts parts that lie askew upright, if they may be turned by any angle. Asks the solver whether a certain number of parts or sets fits on the bed, and goes on to one more until the time is up. Short knapsack and strip searches help out. Only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
 | `pipeline.py` | Runs the steps in order: outlines, search, centring and checks |
 | `validator.py` | Measures the real distances from the original projections and the supports at the chosen angle. Checks edges, spacing, overlaps and obstacles independently of the solver, and restores complete sets after dropping conflicts |
 | `session.py` / `plugin.py` / `ui_page.py` | Orca window, background threads, progress and preview |

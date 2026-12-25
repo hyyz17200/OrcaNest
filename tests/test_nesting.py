@@ -300,6 +300,18 @@ def test_repeated_question_gives_the_real_angles(monkeypatch):
             assert report.ok and report.count == 4, report.violations
 
 
+def test_parts_that_lie_askew_are_put_upright():
+    askew, bed = geo.place(ANGLE, 17, 0, 0), box(0, 0, 160, 160)
+    solver = nesting.Nester((askew, ANGLE), bed, NestParams(time_limit=3), quantities=(2, 1))
+    assert [angle % 180 for angle in solver.upright] == pytest.approx([163, 0])
+    result = solver.run()
+    assert {round((p.angle + (0 if p.part else 17)) % 90, 6) % 90 for p in result.placements} == {0}
+    assert validator.check((askew, ANGLE), result.placements, bed, 2, 3).ok
+    # Not where the user or the supports allow certain rotations only.
+    assert nesting.Nester(askew, bed, NestParams(rotation_step=90)).upright == [0]
+    assert nesting.Nester([nesting.Choice((askew,), ((0, 90),))], bed, NestParams()).upright == [0]
+
+
 def test_round_bed():
     bed = shapely.Point(100, 100).buffer(100)
     res = nest(ANGLE, bed, NestParams(time_limit=4))
