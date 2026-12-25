@@ -11,7 +11,7 @@ For installation and a quick start, see the [README](../README.md).
    - Parts you untick stay where they are, and the layout goes around them. To keep all parts and only add more, see [Keep the current layout](#keep-the-current-layout).
    - Greyed-out parts cannot be arranged. The copies on this plate must be printable, and all copies must have the same scale and mirroring.
    - Parts with a **support** tag [keep clear of their supports](#supports).
-3. **Click Optimize.** The preview updates whenever more complete sets fit. You can stop at any time. At the end, OrcaNest checks the original outlines, drops parts that conflict and keeps only complete sets, so there can be slightly fewer parts than during the search. The search is time-limited and does not guarantee the best possible layout.
+3. **Click Optimize.** The preview updates whenever more complete sets fit. OrcaNest checks every layout on the original outlines before it shows it, drops parts that conflict and keeps only complete sets, so the preview never promises more than you get. You can stop at any time. The search is time-limited and does not guarantee the best possible layout.
 4. **Click Apply or Apply and slice.** The one you used last is highlighted. OrcaNest makes sure that the project has not changed, then writes each position and reads it back. It never saves the project. Check the result in Orca and save it yourself.
 5. **Undo the whole layout.** After applying, Orca shows a notification in the lower right corner. **Undo layout** takes you back to the state before, in about 11 s for 60 parts. The notification disappears after about five minutes, or stays if slicing gave warnings. If you have moved parts or changed quantities since, OrcaNest refuses, so that your own changes are not lost.
 
@@ -148,7 +148,7 @@ python -m orcanest project.3mf --list      # list the object IDs
 | `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
 | `tower.py` / `nozzles.py` | Works out the size and place of the prime tower, and which part of the bed the nozzles in use reach |
 | `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
-| `nesting.py` | Puts parts that lie askew upright, if they may be turned by any angle. Asks the solver whether a certain number of parts or sets fits on the bed, and goes on to one more until the time is up. Short knapsack and strip searches help out. Only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
+| `nesting.py` | Puts parts that lie askew upright, if they may be turned by any angle. Asks the solver whether a certain number of parts or sets fits on the bed, and goes on to one more until the time is up. Short knapsack and strip searches help out. Only publishes complete sets that pass the exact check. If there is room to spare, it also searches for the smallest layout |
 | `pipeline.py` | Runs the steps in order: outlines, search, centring and checks |
 | `validator.py` | Measures the real distances from the original projections and the supports at the chosen angle. Checks edges, spacing, overlaps and obstacles independently of the solver, and restores complete sets after dropping conflicts |
 | `session.py` / `plugin.py` / `ui_page.py` | Orca window, background threads, progress and preview |

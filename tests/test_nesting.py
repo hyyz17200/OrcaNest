@@ -270,6 +270,29 @@ def test_search_starts_in_the_middle_and_then_asks_for_one_more(monkeypatch):
                                       ("bed", 81, 8), ("x 90deg", 81, 8), ("bed", 81, 16), ("y 90deg", 81, 8)]
 
 
+def test_the_check_does_not_steer_the_search(monkeypatch):
+    """It always rejects one part here. The same questions follow, and only what passed is shown."""
+    questions, shown = [], []
+    for check in (None, lambda placements: placements[:-1]):
+        nester = nesting.Nester(box(0, 0, 18, 18), box(0, 0, 200, 200), NestParams(max_count=1000, time_limit=60),
+                                on_layout=lambda placements: shown.append(len(placements)), check=check)
+        questions.append(pretend(monkeypatch, nester, 80))
+        res = nester.run()
+    assert questions[0] == questions[1] and len(questions[0]) > 10
+    assert (len(res.placements), res.solver_count) == (79, 80)
+    half = len(shown) // 2
+    assert shown[half:] == [n - 1 for n in shown[:half]] == [n for _, n in res.history]
+
+
+def test_a_larger_layout_that_fails_the_check_does_not_replace_a_good_one():
+    nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams(),
+                            check=lambda placements: placements if len(placements) < 6 else placements[:3])
+    layout = [Placement(0, 0, 0)] * 6
+    nester._improve(layout[:5], "first")
+    nester._improve(layout, "with conflicts")
+    assert len(nester.checked) == 5 and nester.sets == 6 and [n for _, n in nester.history] == [5]
+
+
 def test_many_parts_try_the_knapsack_early(monkeypatch):
     nester = nesting.Nester(box(0, 0, 18, 18), box(0, 0, 306, 306), NestParams(max_count=1000, time_limit=60))
     asked = pretend(monkeypatch, nester, 200)

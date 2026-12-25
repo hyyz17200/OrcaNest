@@ -14,8 +14,10 @@ or N sets, fit on this bed, with its real shape and its excluded areas?
 Where a limit ended the search, ``pull_together`` finds a small group for the
 middle of the bed.
 
-Every layout returned is checked again by ``validator`` on the exact
-footprint, so solver tolerances can never leak into the output.
+``check`` tests every better layout on the exact footprint before anyone sees
+it, so solver tolerances can never leak into the output. The search itself goes
+by the number that the solver reached. Otherwise a layout that loses a part to
+the check would be asked for again and again.
 """
 
 from __future__ import annotations
@@ -71,10 +73,12 @@ class NestResult:
     history: list[tuple[float, int]] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     area_sets: int = 0    # by area alone, ignoring max_count
+    solver_count: int = 0       # parts in the solver's best layout, before the check
 
 
 ProgressFn = Callable[[int, float, str], None]
 LayoutFn = Callable[[list[Placement]], None]
+CheckFn = Callable[[list[Placement]], list[Placement]]
 
 
 @dataclass(frozen=True)
@@ -153,8 +157,8 @@ class Nester:
                  on_progress: ProgressFn | None = None,
                  cancel: threading.Event | None = None,
                  on_layout: LayoutFn | None = None, quantities: tuple[int, ...] = (1,),
-                 on_log: Callable[[str], None] | None = None):
-        """``part`` may list several choices of shapes for the same parts."""
+                 on_log: Callable[[str], None] | None = None, check: CheckFn | None = None):
+        """``part`` may list several choices of shapes for the same parts. ``check`` returns what is valid of a layout."""
         from ._compat import import_packingsolver
         ps = import_packingsolver()
         ir, Objective = ps.irregular, ps.Objective
@@ -180,7 +184,9 @@ class Nester:
         self.on_layout = on_layout
         self.on_log = on_log
         self.cancel = cancel or threading.Event()
-        self.best: list[Placement] = []
+        self.check = check or (lambda placements: placements)
+        self.best: list[Placement] = []         # of the solver, which steers the search
+        self.checked: list[Placement] = []      # what counts for everyone else
         self.history: list[tuple[float, int]] = []
         self.log: list[str] = []
         self.t0 = time.time()
@@ -233,7 +239,14 @@ class Nester:
     def _improve(self, placements: list[Placement], how: str):
         placements = complete_sets(placements, self.quantities)
         if len(placements) > len(self.best):
-            self.best = placements
+            self.best, found = placements, len(placements)
+            placements = self.check(placements)
+            if len(placements) < found:
+                self._note(tr(f"{count_text(found)} found, {len(placements)} of them pass the exact check ({how})",
+                              f"找到 {found} 件，精确校验后保留 {len(placements)} 件 ({how})"))
+            if len(placements) <= len(self.checked):
+                return
+            self.checked = placements
             self.history.append((self._elapsed(), len(placements)))
             amount = count_text(len(placements))
             if self.per_set > 1:
@@ -433,7 +446,7 @@ class Nester:
             self._search()
         except Cancelled:
             self._note(tr("stopped by user", "用户已停止求解"))
-        return NestResult(self.best, self._elapsed(), self.history, self.log, self.area_sets)
+        return NestResult(self.checked, self._elapsed(), self.history, self.log, self.area_sets, len(self.best))
 
     def _try(self, n: int, where: str, way: Way, budget: float) -> bool:
         """Ask for n copies or sets, on the bed or in a strip along x or y."""

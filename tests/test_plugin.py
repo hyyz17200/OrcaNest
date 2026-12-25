@@ -335,8 +335,8 @@ def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
         preview = _wait(win, "preview")
         assert 'id="part"' in preview["svg"] and 'id="copies"' in preview["svg"]
         snapshots = [m["poses"] for m in win.posted if m["type"] == "progress"]
-        assert [len(p) for p in snapshots] == [1, 15, 71]
-        assert snapshots[-1][-1] == [192, 132, 90, 0]
+        assert [len(p) for p in snapshots] == [1, 15, 70]       # checked before anyone sees them
+        assert any("精确校验后保留 70 件" in m["line"] for m in win.posted if m["type"] == "log")
         assert len(reg["items"]) == 1
     finally:
         send({"type": "cancel"})
@@ -344,8 +344,8 @@ def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
     result = _wait(win, "result")
     assert result["valid"] and result["solver_count"] == 71
     assert len(result["poses"]) == result["count"] == 70
-    # The same layout without the overlap, moved to the middle in one piece.
-    assert np.array(result["poses"]) - snapshots[-1][:-1] == pytest.approx(np.tile([26, 56, 0, 0], (70, 1)))
+    # The same layout, moved to the middle in one piece.
+    assert np.array(result["poses"]) - snapshots[-1] == pytest.approx(np.tile([26, 56, 0, 0], (70, 1)))
     win.close()
     wait_closed(cap)
 

@@ -273,8 +273,15 @@ def run(job: Job, params: NestParams,
         on_layout: LayoutFn | None = None,
         on_log: Callable[[str], None] | None = None) -> JobResult:
     t0 = time.time()
-    nester = Nester(_choices(job.footprints), job.bed.shape, params,
-                    job.solver_obstacles, on_progress, cancel, on_layout, job.quantities, on_log)
+    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances,
+                 hull_free=job.bed.hull_free)
+
+    def valid(placements):
+        return validator.legalize(job.footprints, placements, job.bed.shape, params.spacing, params.margin,
+                                  job.obstacles, job.quantities, **rules)
+
+    nester = Nester(_choices(job.footprints), job.bed.shape, params, job.solver_obstacles, on_progress, cancel, on_layout,
+                    job.quantities, on_log, lambda placements: valid(placements)[0])
     res = nester.run()
     groups = []
     if len(res.placements) == params.max_count * nester.per_set > 1:
@@ -282,13 +289,7 @@ def run(job: Job, params: NestParams,
         groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.strips[:2]]
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
-    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances,
-                 hull_free=job.bed.hull_free)
-    placements, report = validator.legalize(
-        job.footprints, res.placements, job.bed.shape,
-        params.spacing, params.margin, job.obstacles, job.quantities, **rules)
-    if len(placements) < len(res.placements):
-        groups = []
+    placements, report = valid(res.placements)
     moved = [m for group in (placements, *groups) if group and (m := _middle(job, params, group))]
     for _, group in sorted(moved, key=lambda m: m[0]):
         found = validator.check(job.footprints, group, job.bed.shape, params.spacing, params.margin, job.obstacles, **rules)
@@ -297,7 +298,7 @@ def run(job: Job, params: NestParams,
             break
     if job.kept and placements:
         report.min_gap = min(report.min_gap, _gap_to_kept(job, placements))
-    return JobResult(job, params, placements, report, len(res.placements), time.time() - t0,
+    return JobResult(job, params, placements, report, res.solver_count, time.time() - t0,
                      res.history, res.log, res.area_sets)
 
 
