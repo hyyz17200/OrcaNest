@@ -195,6 +195,18 @@ def test_smallest_gap_includes_the_kept_parts(plugin_mod):
     close(cap, win)
 
 
+def test_only_a_layout_with_kept_parts_gives_up_questions(plugin_mod, monkeypatch):
+    from orcanest import pipeline
+    seen, real = [], pipeline.Nester
+    monkeypatch.setattr(pipeline, "Nester", lambda *a, **k: seen.append(k["give_up"]) or real(*a, **k))
+    cap, win, reg = opened(plugin_mod)
+    cap.active.session.join()
+    for keep in (True, False):
+        search(cap, win, request(keep=keep))
+    assert seen == [True, False]
+    close(cap, win)
+
+
 def branch(angle):
     a = math.radians(angle)
     return [[(0, 0), (14 * math.cos(a), 14 * math.sin(a))]]

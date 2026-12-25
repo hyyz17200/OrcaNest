@@ -281,7 +281,7 @@ def run(job: Job, params: NestParams,
                                   job.obstacles, job.quantities, **rules)
 
     nester = Nester(_choices(job.footprints), job.bed.shape, params, job.solver_obstacles, on_progress, cancel, on_layout,
-                    job.quantities, on_log, lambda placements: valid(placements)[0])
+                    job.quantities, on_log, lambda placements: valid(placements)[0], give_up=bool(job.kept))
     res = nester.run()
     groups = []
     if len(res.placements) == params.max_count * nester.per_set > 1:

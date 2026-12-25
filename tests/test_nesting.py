@@ -80,6 +80,94 @@ def test_stop_does_not_wait_for_the_solver(monkeypatch):
     assert late.wait(5) and [len(s) for s in seen] == [1]
 
 
+class SlowSolver:
+    """Finds one part more with every question, ignores its time, and has a better layout after ``go_on``."""
+
+    def __init__(self):
+        self.go_on, self.runs, self.late = threading.Event(), [], []
+
+    def __call__(self, instance, p):
+        self.runs.append(threading.current_thread())
+        p.new_solution_callback(SimpleNamespace(solution=len(self.runs)))
+        self.go_on.wait(20)
+        try:
+            p.new_solution_callback(SimpleNamespace(solution=50))
+        except nesting._Stop:
+            self.late.append("ignored")
+
+    def nester(self, monkeypatch, seconds=60., **kwargs):
+        nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams(time_limit=seconds), **kwargs)
+        monkeypatch.setattr(nester, "ir", SimpleNamespace(OptimizeParameters=nester.ir.OptimizeParameters, optimize=self))
+        return nester
+
+    @staticmethod
+    def ask(nester):
+        nester._optimize(None, .05, lambda n: nester._improve([Placement(0, 0, 0)] * n, "test"))
+
+
+def test_a_question_that_ignores_its_time_is_given_up(monkeypatch):
+    monkeypatch.setattr(nesting, "_PATIENCE", .1)
+    slow = SlowSolver()
+    nester = slow.nester(monkeypatch, give_up=True)
+    started = nesting.time.time()
+    slow.ask(nester)
+    slow.ask(nester)
+    assert nesting.time.time() - started < 2 and len(slow.runs) == 2 and all(run.is_alive() for run in slow.runs)
+    slow.go_on.set()
+    for run in slow.runs:
+        run.join(5)
+    assert slow.late == ["ignored"] * 2
+    assert len(nester.best) == len(nester.checked) == 2 and [n for _, n in nester.history] == [1, 2]
+
+
+def test_without_kept_parts_every_question_runs_out(monkeypatch):
+    monkeypatch.setattr(nesting, "_PATIENCE", 0)
+    slow = SlowSolver()
+    nester = slow.nester(monkeypatch)
+    threading.Timer(.6, slow.go_on.set).start()
+    slow.ask(nester)
+    assert len(nester.best) == 50 and not nester.left and not slow.late
+
+
+def test_no_more_than_two_given_up_runs_are_left_when_a_question_starts(monkeypatch):
+    monkeypatch.setattr(nesting, "_PATIENCE", 0)
+    slow, cancel = SlowSolver(), threading.Event()
+    nester = slow.nester(monkeypatch, give_up=True, cancel=cancel)
+    for _ in range(3):
+        slow.ask(nester)
+    nester.deadline = nesting.time.time() + .3      # the time runs out while waiting
+    slow.ask(nester)
+    assert nester._remaining() < .05 and len(slow.runs) == 3
+    assert nester.pull_together(1, nester.strips[0], 5) == [] and len(slow.runs) == 3
+    nester.deadline += 60
+    threading.Timer(.3, cancel.set).start()         # so does Stop end it
+    started = nesting.time.time()
+    with pytest.raises(nesting.Cancelled):
+        slow.ask(nester)
+    assert nesting.time.time() - started < 2 and len(slow.runs) == 3
+    cancel.clear()
+    threading.Timer(.3, slow.go_on.set).start()     # or one of them comes to its end
+    slow.ask(nester)
+    assert len(slow.runs) == 4 and len(slow.late) >= 1
+
+
+def test_a_new_search_does_not_wait_for_the_runs_of_the_last_one(monkeypatch):
+    monkeypatch.setattr(nesting, "_PATIENCE", 0)
+    slow, cancel = SlowSolver(), threading.Event()
+    first = slow.nester(monkeypatch, give_up=True, cancel=cancel)
+    for _ in range(3):
+        slow.ask(first)
+    cancel.set()
+    second = slow.nester(monkeypatch, give_up=True, cancel=threading.Event())
+    started = nesting.time.time()
+    slow.ask(second)
+    assert nesting.time.time() - started < 1 and len(slow.runs) == 4 and len(second.best) == 4
+    slow.go_on.set()
+    for run in slow.runs:
+        run.join(5)
+    assert slow.late == ["ignored"] * 4 and (len(first.checked), len(second.checked)) == (3, 4)
+
+
 def test_solver_errors_reach_the_search(monkeypatch):
     nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams())
 

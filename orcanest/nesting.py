@@ -49,6 +49,13 @@ LONGEST = 20.0
 _GROWTH = 10e6
 
 
+# With ``give_up``, a question may take this much longer than it should, in
+# seconds. Then the search goes on, while the solver runs out in the background.
+# Only so many of its runs may be left over when the next question starts.
+_PATIENCE = 1.0
+_MOST_LEFT = 2
+
+
 class Cancelled(Exception):
     pass
 
@@ -157,8 +164,9 @@ class Nester:
                  on_progress: ProgressFn | None = None,
                  cancel: threading.Event | None = None,
                  on_layout: LayoutFn | None = None, quantities: tuple[int, ...] = (1,),
-                 on_log: Callable[[str], None] | None = None, check: CheckFn | None = None):
-        """``part`` may list several choices of shapes for the same parts. ``check`` returns what is valid of a layout."""
+                 on_log: Callable[[str], None] | None = None, check: CheckFn | None = None, give_up: bool = False):
+        """``part`` may list several choices of shapes for the same parts. ``check`` returns what is valid of a layout.
+        ``give_up`` goes on when the solver ignores its time, as it does with many obstacles."""
         from ._compat import import_packingsolver
         ps = import_packingsolver()
         ir, Objective = ps.irregular, ps.Objective
@@ -185,6 +193,8 @@ class Nester:
         self.on_log = on_log
         self.cancel = cancel or threading.Event()
         self.check = check or (lambda placements: placements)
+        self.give_up = give_up
+        self.left: list[threading.Event] = []   # one per run that was given up, set at its end
         self.best: list[Placement] = []         # of the solver, which steers the search
         self.checked: list[Placement] = []      # what counts for everyone else
         self.history: list[tuple[float, int]] = []
@@ -288,7 +298,14 @@ class Nester:
         b.set_item_item_minimum_spacing(self.params.spacing + SAFETY + more)
         return b.build()
 
+    def _crowded(self) -> bool:
+        return sum(not ended.is_set() for ended in self.left) > _MOST_LEFT
+
     def _optimize(self, instance, budget: float, on_solution):
+        while self._crowded() and not self.cancel.is_set():
+            if self._remaining() < .05:
+                return
+            time.sleep(.05)
         if self.cancel.is_set():
             raise Cancelled()
         ir = self.ir
@@ -299,10 +316,11 @@ class Nester:
 
         context = copy_context()    # the solver calls back from threads of its own
         publishing, finished, errors = threading.Lock(), threading.Event(), []
+        over = threading.Event()    # given up, set under the lock
 
         def cb(output):
             with publishing:
-                if self.cancel.is_set() or context.copy().run(on_solution, output.solution):
+                if self.cancel.is_set() or over.is_set() or context.copy().run(on_solution, output.solution):
                     raise _Stop()
 
         def solve():
@@ -318,9 +336,14 @@ class Nester:
         # it runs out in a thread of its own, and nothing it finds then counts.
         p.new_solution_callback = cb
         threading.Thread(target=solve, name="OrcaNest solver", daemon=True).start()
+        latest = time.time() + p.time_limit + _PATIENCE if self.give_up else float("inf")
         while not finished.wait(.05):
-            if self.cancel.is_set():
+            if self.cancel.is_set() or time.time() > latest:
                 break
+        if self.give_up and not finished.is_set():
+            self.left.append(finished)
+            with publishing:    # a layout on its way still counts, a later one does not
+                over.set()
         if self.cancel.is_set():
             with publishing:    # a layout on its way still counts
                 raise Cancelled()
@@ -417,6 +440,8 @@ class Nester:
 
     def pull_together(self, n: int, way: Way, budget: float) -> list[Placement]:
         """Exactly n copies in a small box with the proportions of the bed. The group still needs a place on it."""
+        if self._crowded():
+            return []       # not worth waiting for
         self._note(tr(f"Pulling the parts together · {way.name} ({budget:.1f}s)", f"收拢零件 · {way.name} ({budget:.1f}s)"))
         x0, y0, x1, y1 = self.bed.bounds
         side = 4 * max(x1 - x0, y1 - y0)
