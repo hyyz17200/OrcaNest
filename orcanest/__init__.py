@@ -1,6 +1,6 @@
 """OrcaNest - irregular (true-shape) nesting for OrcaSlicer 3MF projects."""
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 
 # Inside OrcaSlicer the embedded interpreter provides the ``orca`` module and
 # imports this package to discover the @orca.plugin class. Outside Orca (CLI,
