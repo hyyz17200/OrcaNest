@@ -253,7 +253,7 @@ def run(job: Job, params: NestParams,
     groups = []
     if len(res.placements) == params.max_count * nester.per_set > 1:
         # The limit left room to spare. A few seconds find nearly all of what there is to gain.
-        groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.ways[:2]]
+        groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.strips[:2]]
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
     rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances,

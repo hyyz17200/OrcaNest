@@ -142,7 +142,8 @@ def test_cancel_mixed_irregular_on_non_rectangular_bed():
     result = Nester(parts, bed, NestParams(time_limit=4), quantities=(1, 2),
                     cancel=cancel, on_layout=preview).run()
     assert result.placements == layouts[-1]
-    assert sorted(p.part for p in result.placements) == [0, 1, 1]
+    kinds = [p.part for p in result.placements]
+    assert kinds and kinds.count(1) == 2 * kinds.count(0)
     assert validator.check(parts, result.placements, bed, 2, 3).ok
     assert any("stopped" in entry for entry in result.log)
 
@@ -228,12 +229,82 @@ def test_fewer_rotations_are_tried_where_support_differs_a_lot():
     choices = pipeline._choices([geo.simplify_footprint(part, 1), fp])
     assert [c.name for c in choices] == ["0/90/180/270", str(single.angles[0]), "90/270"]
     solver = Nester(choices, box(0, 0, 200, 200), NestParams(), quantities=(1, 1))
-    assert [way.choice.name for way in solver.ways] == [str(single.angles[0]), "90/270", "0/90/180/270", str(single.angles[0])]
-    assert [way.name.split(" · ")[0] for way in solver.ways] == ["0/180", "90deg", "free", "15deg"]
+    assert [way.name for way in solver.ways] == [f"90deg · {single.angles[0]}", "90deg · 90/270", "90deg · 0/90/180/270"]
+    # Asked again, all parts are turned by an angle that leaves every part its rotations.
+    assert [way.turn for way in solver.ways] == [0, 180, 90]
+    assert [way.name.split(" · ")[0] for way in solver.strips] == ["0/180"] * 3 + ["90deg"] * 3
     # The usual case: all directions need about the same space.
     even = {a: part.union(arms[0]).union(box(0, 5, 1 + a / 900, 6)) for a in arms}
     assert geo.narrower(geo.simplify_footprint(part, 1, angles=tuple(arms), outlines=even), 1) == ()
     assert geo.narrower(single, 1) == ()
+
+
+def pretend(monkeypatch, nester, fits):
+    """No solver: ``fits`` copies fit, however one asks. Every question takes all of its time. Returns the questions."""
+    clock, asked = [nester.t0], []
+    monkeypatch.setattr(nesting, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def ask(where, n, seconds):
+        asked.append((where, n, round(seconds, 1)))
+        clock[0] += seconds
+        if n <= fits and n > len(nester.best):
+            nester._improve([Placement(0, 0, 0)] * n, where)
+        return n <= fits
+
+    monkeypatch.setattr(nester, "bed_fits", lambda n, way, seconds: ask("bed", n, seconds))
+    monkeypatch.setattr(nester, "strip_fits", lambda n, axis, way, seconds: ask(f"{axis} {way.name}", n, seconds))
+    monkeypatch.setattr(nester, "knapsack", lambda seconds, way: asked.append((way.name, 0, round(seconds, 1))))
+    return asked
+
+
+def test_search_starts_in_the_middle_and_then_asks_for_one_more(monkeypatch):
+    part, bed = box(0, 0, 18, 18), box(0, 0, 206, 206)
+    nester = nesting.Nester(part, bed, NestParams(max_count=1000, time_limit=60))
+    asked = pretend(monkeypatch, nester, 87)
+    assert nester.upper == 102 and len(nester.run().placements) == 87
+    start = [n for where, n, _ in asked[:asked.index(("0/180", 0, .5))]]
+    assert start == [56, 72, 82, 89, 85, 87]
+    assert [a[0] for a in asked if not a[1]] == ["0/180", "90deg", "free"]
+    # Twice as long after every no, with strips from the second one on.
+    assert asked[len(start) + 3:] == [("bed", 88, 1), ("bed", 88, 2), ("x 0/180", 88, 2), ("bed", 88, 4), ("y 0/180", 88, 4),
+                                      ("bed", 88, 8), ("x 90deg", 88, 8), ("bed", 88, 16), ("y 90deg", 88, 9)]
+
+
+def test_long_searches_keep_questions_short(monkeypatch):
+    nester = nesting.Nester(box(0, 0, 18, 18), Polygon([(0, 0), (206, 0), (206, 100), (100, 206), (0, 206)]),
+                            NestParams(max_count=1000, time_limit=600))
+    asked = pretend(monkeypatch, nester, 50)
+    nester.run()
+    assert max(seconds for *_, seconds in asked) == nesting.LONGEST
+    assert not any(where[0] in "xy" for where, *_ in asked)     # strips cannot be cut from this bed
+    # A solver that gives up at once is not asked for ten minutes.
+    nester = nesting.Nester(box(0, 0, 18, 18), box(0, 0, 206, 206), NestParams(max_count=1000, time_limit=600))
+    monkeypatch.setattr(nesting, "time", SimpleNamespace(time=lambda: nester.t0))
+    monkeypatch.setattr(nester, "_optimize", lambda *a: None)
+    nester.run()
+    assert len(nester.log) < 40
+
+
+def test_repeated_question_gives_the_real_angles(monkeypatch):
+    bed, obstacle = box(0, 0, 120, 75), box(50, 0, 60, 12)
+    hook = Polygon([(3, 0), (33, 0), (33, 8), (11, 8), (11, 25), (3, 25)])
+    for angles in ((), (0,), (90, 270), (0, 90, 180, 270)):
+        nester = nesting.Nester([nesting.Choice((hook,), (angles,))], bed, NestParams(), [obstacle])
+        way = nester.ways[0]
+        assert way.turn == {(): 90, (0,): 0, (90, 270): 180}.get(angles, 90)
+        for _ in range(4):
+            nester.best = []
+            assert nester.bed_fits(4, way, 3)
+            assert {round(p.angle) % 360 for p in nester.best} <= set(angles or (0, 90, 180, 270))
+            report = validator.check(hook, nester.best, bed, 2, 3, [obstacle])
+            assert report.ok and report.count == 4, report.violations
+
+
+def test_round_bed():
+    bed = shapely.Point(100, 100).buffer(100)
+    res = nest(ANGLE, bed, NestParams(time_limit=4))
+    assert validator.check(ANGLE, res.placements, bed, 2, 3).ok
+    assert len(res.placements) >= 27
 
 
 ANGLE = Polygon([(0, 0), (40, 0), (40, 10), (10, 10), (10, 30), (0, 30)])

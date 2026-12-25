@@ -128,7 +128,7 @@ python -m orcanest project.3mf --list      # list the object IDs
 | `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
 | `tower.py` / `nozzles.py` | Works out the size and place of the prime tower, and which part of the bed the nozzles in use reach |
 | `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
-| `nesting.py` | Packs single parts with knapsack and strip searches. For sets, it fixes the quantity of each part, tries rotations and packing directions within the time limit, and only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
+| `nesting.py` | Asks the solver whether a certain number of parts or sets fits on the bed, and goes on to one more until the time is up. Short knapsack and strip searches help out. Only publishes complete sets. If there is room to spare, it also searches for the smallest layout |
 | `pipeline.py` | Runs the steps in order: outlines, search, centring and checks |
 | `validator.py` | Measures the real distances from the original projections and the supports at the chosen angle. Checks edges, spacing, overlaps and obstacles independently of the solver, and restores complete sets after dropping conflicts |
 | `session.py` / `plugin.py` / `ui_page.py` | Orca window, background threads, progress and preview |
@@ -148,7 +148,7 @@ Meshes, scale and orientation (instance matrix = Rz(θ) · original matrix), mat
 - Printers with two nozzles are only checked by slicing in Orca, not on real hardware.
 - Slicing in the background is only tested on Windows. OrcaNest needs permission to run `orca-slicer`. If you choose No, Orca disables the plugin.
 - OrcaNest warns about projects that print by object. The toolhead needs clearance there, which a dense layout does not leave. It also warns about spiral vase mode, where Orca prints only one part per plate unless it prints by object.
-- After you click **Stop**, only the final checks still have to finish. The solver ends its current step in the background and keeps the processor busy until then.
-- The longer a single step of the search runs, the more memory it takes. If free memory is short, OrcaNest cuts very long steps. A search with a limit of half an hour or more may then end early.
+- After you click **Stop**, only the final checks still have to finish. The solver ends its current step in the background and keeps the processor busy until then, for 20 s at most.
+- The longer a single step of the search runs, the more memory it takes. OrcaNest limits a step to 20 s, or less if free memory is very short.
 - After you apply the layout, Orca itself needs about 200 MB for every copy and million faces. If your model has very many faces and memory is short, right-click it in Orca and reduce them with **Simplify Model** first.
 - PackingSolver is an abi3 build and depends on `python3.dll`, while the Python in Orca only comes with `python312.dll`. OrcaNest includes the official CPython 3.12 forwarder `python3.dll` (PSF license) and uses it only if the normal import fails (see `_compat.py`).

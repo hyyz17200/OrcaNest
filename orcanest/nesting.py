@@ -1,16 +1,15 @@
 """Irregular nesting through PackingSolver.
 
-Single-copy strategy (all inside one time budget):
+The search asks the solver one question again and again: do exactly N copies,
+or N sets, fit on this bed, with its real shape and its excluded areas?
 
-1. Knapsack (profit 1 per copy) on the real bed -> baseline count.
-2. "Does N fit?" probes for N = best+1, best+2, ...: an open-dimension strip
-   packing of exactly N copies (strip along X or Y, several sets of rotations).
-   As soon as the strip length fits within the bed the probe stops early
-   and N becomes the new best. Strip packing compacts far better than the
-   knapsack mode for many identical parts.
-
-Kits probe fixed multiples of the requested quantities on the bed and
-in strips. Only complete sets are published.
+1. Start in the middle of what the area allows, go up after a yes and halfway
+   back after a no. That gives a good layout within a second.
+2. Single parts only: short knapsack runs (as many copies as possible), which
+   are good at many small parts.
+3. Ask for one more, for twice as long after every no. From the second no on,
+   also look for the shortest strip that holds N copies. That finds some
+   layouts which the question about the bed misses, and uses holes in parts.
 
 Where a limit ended the search, ``pull_together`` finds a small group for the
 middle of the bed.
@@ -23,9 +22,9 @@ from __future__ import annotations
 
 from .i18n import count_text, tr
 
-import math
 import threading
 import time
+from collections import Counter
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Callable
@@ -39,6 +38,10 @@ from .project3mf import Placement
 
 # Extra solver-side clearance (mm) so the exact-geometry validator never trips.
 SAFETY = 0.02
+
+# The longest that the solver may think about one question, in seconds. After
+# Stop it runs out in the background.
+LONGEST = 20.0
 
 # The solver only gives memory back at the end of a run, and until then
 # it takes up to this much more every second, in bytes.
@@ -96,6 +99,12 @@ class Way:
     choice: Choice
     rotations: list
 
+    @property
+    def turn(self) -> int:
+        """All parts can be turned by this angle and still have the same rotations."""
+        allowed = [set(own) or {r[0] for r in self.rotations} for own in self.choice.angles]
+        return next((t for t in (90, 180) if all({(a + t) % 360 for a in s} == s for s in allowed)), 0)
+
 
 def _shape_with_holes(ir, poly: Polygon):
     outer = ir.build_shape(geo.ring_points(poly.exterior, ccw=True))
@@ -109,23 +118,17 @@ def _discrete(step: float):
 
 
 def rotation_sets(step: float) -> list[tuple[str, list]]:
-    """Rotations to try for parts without rotations of their own, most effective first."""
+    """Rotations to try for parts without rotations of their own."""
     if step and step > 0:
         return [(f"{step:g}deg", _discrete(step))]
-    return [("0/180", _discrete(180)), ("90deg", _discrete(90)),
-            ("free", [(0.0, 360.0, False)]), ("15deg", _discrete(15))]
+    return [("0/180", _discrete(180)), ("90deg", _discrete(90)), ("free", [(0.0, 360.0, False)])]
 
 
-def ways(choices: list[Choice], step: float) -> list[Way]:
-    """Every choice and every set of rotations at least once, most effective first."""
+def ways(choices: list[Choice], rotations: list[tuple[str, list]]) -> list[Way]:
+    """Every choice with every set of rotations, as far as any part is free to use them."""
     if all(choices[0].angles):
         return [Way(c.name, c, []) for c in choices]
-    free = rotation_sets(step)
-    out = []
-    for i in range(max(len(free), len(choices))):
-        (name, rotations), choice = free[i % len(free)], choices[i % len(choices)]
-        out.append(Way(" · ".join(filter(None, (name, choice.name))), choice, rotations))
-    return out
+    return [Way(" · ".join(filter(None, (name, c.name))), c, r) for name, r in rotations for c in choices]
 
 
 def complete_sets(placements: list[Placement], quantities: tuple[int, ...]) -> list[Placement]:
@@ -165,7 +168,11 @@ class Nester:
             raise ValueError(tr("Specify a quantity for each object.", "每种零件需要指定每套用量"))
         self.quantities = quantities
         self.per_set = sum(quantities)
-        self.ways = ways(sorted(part, key=self._set_area), params.rotation_step)
+        choices, sets = sorted(part, key=self._set_area), rotation_sets(params.rotation_step)
+        self.ways = ways(choices, sets[1:2] or sets)    # for the question about the bed, the last success first
+        self.strips = ways(choices, sets[:2])
+        self.fillings = ways(choices, sets)
+        self.asked = Counter()
         self.obstacles = obstacles or []
         self.on_progress = on_progress
         self.on_layout = on_layout
@@ -178,7 +185,7 @@ class Nester:
         self.deadline = self.t0 + params.time_limit
         x0, y0, x1, y1 = bed.bounds
         self.rect = abs(bed.area - (x1 - x0) * (y1 - y0)) < 1e-6 * bed.area
-        self.shapes = {id(g): [_shape_with_holes(ir, p) for p in geo.polygons(g)] for c in part for g in c.parts}
+        self.shapes = {}
         self.area_sets = self._area_bound()
         self.upper = min(params.max_count, self.area_sets)
 
@@ -198,6 +205,16 @@ class Nester:
         usable = region.area
         cell = min(self._set_area(way.choice) for way in self.ways)
         return max(0, int(usable // max(cell, 1e-9)))
+
+    @property
+    def sets(self) -> int:
+        return len(self.best) // self.per_set
+
+    def _shape(self, part: BaseGeometry, turn: int) -> list:
+        key = id(part), turn
+        if key not in self.shapes:
+            self.shapes[key] = [_shape_with_holes(self.ir, p) for p in geo.polygons(geo.place(part, turn, 0, 0))]
+        return self.shapes[key]
 
     def _remaining(self) -> float:
         return self.deadline - time.time()
@@ -231,8 +248,9 @@ class Nester:
                 except Exception:
                     pass
 
-    def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None):
-        """``aspect`` is the height / width of a box to keep small, away from the bed and its obstacles."""
+    def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None, turn: int = 0):
+        """``aspect`` is the height / width of a box to keep small, away from the bed and its obstacles.
+        The solver gets all parts turned by ``turn``."""
         ir = self.ir
         b = ir.InstanceBuilder()
         b.set_objective(objective)
@@ -244,7 +262,7 @@ class Nester:
                 did = b.add_defect(bid, 0, _shape_with_holes(self.ir, Polygon(poly.exterior)))
                 b.set_item_defect_minimum_spacing(bid, did, self.params.spacing + SAFETY)
         for part, own, quantity in zip(way.choice.parts, way.choice.angles, self.quantities):
-            items = [ir.ItemShape(s) for s in self.shapes[id(part)]]
+            items = [ir.ItemShape(s) for s in self._shape(part, turn)]
             # In partial knapsack solutions avoid favouring tiny parts by count.
             profit = part.area if len(self.quantities) > 1 else 1.0
             b.add_item_type(items if len(items) > 1 else items[0],
@@ -295,22 +313,21 @@ class Nester:
             self._note(f"solver error: {str(e)[-120:]}")    # solver-internal geometry failure: skip this config
 
     @staticmethod
-    def _items(solution) -> list[Placement]:
+    def _items(solution, turn: int = 0) -> list[Placement]:
         if solution.number_of_bins() == 0:
             return []
-        return [Placement(float(it.angle) % 360.0, float(it.bl_corner.x), float(it.bl_corner.y), int(it.item_type_id))
+        return [Placement((float(it.angle) + turn) % 360.0, float(it.bl_corner.x), float(it.bl_corner.y), int(it.item_type_id))
                 for it in solution.bin(0).items]
 
     # -------------------------------------------------------------- phases
-    def knapsack(self, budget: float, way: Way, sets: int | None = None):
-        sets = sets or self.upper
-        if self.per_set == 1:
-            self._note(tr(f"Knapsack {way.name} · Up to {count_text(sets)} ({budget:.1f}s)", f"背包求解 {way.name} · 最多 {sets} 件 ({budget:.1f}s)"))
-        ir = self.ir
+    def _bed_shape(self):
+        return self.ir.build_shape(geo.ring_points(self.bed.exterior, ccw=True))
+
+    def knapsack(self, budget: float, way: Way):
+        """As many copies as possible, for single parts."""
+        self._note(tr(f"Knapsack {way.name} · Up to {count_text(self.upper)} ({budget:.1f}s)", f"背包求解 {way.name} · 最多 {self.upper} 件 ({budget:.1f}s)"))
         try:
-            inst = self._builder(self.Objective.Knapsack,
-                                 ir.build_shape(geo.ring_points(self.bed.exterior, ccw=True)),
-                                 way, sets)
+            inst = self._builder(self.Objective.Knapsack, self._bed_shape(), way, self.upper)
         except RuntimeError as e:
             self._note(f"instance error: {str(e)[-120:]}")
             return
@@ -319,12 +336,34 @@ class Nester:
             n = sol.number_of_items()
             if n > len(self.best):
                 self._improve(self._items(sol), f"knapsack {way.name}")
-            return n >= sets * self.per_set
+            return n >= self.upper
 
         self._optimize(inst, budget, on_sol)
 
+    def bed_fits(self, n: int, way: Way, budget: float) -> bool:
+        """Do exactly n copies or sets fit on the bed? The solver only answers a yes."""
+        # The same question would get the same answer again, and the solver's
+        # random numbers cannot be changed from here. Turned parts lead its
+        # local search along another way to the same layouts.
+        turn = self.asked[way.name, n] * way.turn % 360
+        self.asked[way.name, n] += 1
+        try:
+            inst = self._builder(self.Objective.Feasibility, self._bed_shape(), way, n, turn=turn)
+        except RuntimeError as e:
+            self._note(f"instance error: {str(e)[-120:]}")
+            return False
+
+        def on_sol(sol):
+            if sol.number_of_items() < n * self.per_set:
+                return False
+            self._improve(self._items(sol, turn), f"bed {way.name}")
+            return True
+
+        self._optimize(inst, budget, on_sol)
+        return self.sets >= n
+
     def strip_fits(self, n: int, axis: str, way: Way, budget: float) -> bool:
-        """Try to pack exactly n copies into the bed via open-dimension strip packing."""
+        """Can the shortest strip that holds n copies be cut from the bed? For rectangular beds."""
         ir = self.ir
         x0, y0, x1, y1 = self.bed.bounds
         m = self.params.margin
@@ -353,7 +392,7 @@ class Nester:
             return False
 
         self._optimize(inst, budget, on_sol)
-        return len(self.best) >= n * self.per_set
+        return self.sets >= n
 
     def pull_together(self, n: int, way: Way, budget: float) -> list[Placement]:
         """Exactly n copies in a small box with the proportions of the bed. The group still needs a place on it."""
@@ -388,70 +427,74 @@ class Nester:
             self._note(tr("stopped by user", "用户已停止求解"))
         return NestResult(self.best, self._elapsed(), self.history, self.log, self.area_sets)
 
-    def _search_sets(self):
-        """Probe exact bills of materials, retaining only complete sets.
+    def _try(self, n: int, where: str, way: Way, budget: float) -> bool:
+        """Ask for n copies or sets, on the bed or in a strip along x or y."""
+        budget = min(budget, self._remaining())
+        if budget < .05:
+            return False
+        name = "bed" if where == "bed" else f"strip {where.upper()}"
+        self._note(tr(f"Trying {count_text(n, sets=self.per_set > 1)} · {name} {way.name} ({budget:.1f}s)",
+                      f"尝试 {count_text(n, sets=self.per_set > 1)} · {name} {way.name} ({budget:.1f}s)"))
+        return self.bed_fits(n, way, budget) if where == "bed" else self.strip_fits(n, where, way, budget)
 
-        Find a small feasible layout first, then bracket the best known count.
-        A timed-out probe isn't proof of infeasibility. Retry with other
-        rotation sets and strip directions within the shared time budget.
-        """
-        if not self.upper:
-            return
-        configs = [(axis, way) for way in self.ways for axis in (("bed", "x", "y") if self.rect else ("bed",))]
-        for idx, (axis, way) in enumerate(configs):
-            high = self.upper
-            while len(self.best) // self.per_set < high and self._remaining() > 0.05:
-                if self.cancel.is_set():
-                    raise Cancelled()
-                low = len(self.best) // self.per_set
-                n = 1 if low == 0 else (low + high + 1) // 2
-                budget = min(self._remaining(), max(0.5, self._remaining() / (len(configs) - idx + 1)))
-                self._note(tr(f"Trying {count_text(n, sets=True)} · {axis} {way.name} ({budget:.1f}s)", f"尝试 {n} 套 · {axis} {way.name} ({budget:.1f}s)"))
-                if axis == "bed":
-                    self.knapsack(budget, way, n)
-                else:
-                    self.strip_fits(n, axis, way, budget)
-                if len(self.best) < n * self.per_set:
-                    high = n - 1
-            if len(self.best) >= self.upper * self.per_set or self._remaining() <= 0.05:
-                break
+    def _on_bed(self, n: int, budget: float) -> bool:
+        for i, way in enumerate(self.ways):
+            if self._try(n, "bed", way, budget):
+                self.ways.insert(0, self.ways.pop(i))
+                return True
+        return False
+
+    def _filling_time(self, way: Way, points: int) -> float:
+        """How long a knapsack run needs for nearly all that it is good for. It takes seconds
+        to find a first layout of outlines with many points."""
+        low, high, _ = way.rotations[0] if way.rotations else (0, 0, False)
+        if low != high:
+            return 1.0 if points <= 50 else 0.0     # any angle
+        if len(way.rotations) == 4:
+            return min(max(.8, points / 28, self.upper * points / 1800), 3.5)
+        return max(.5, points / 50)
 
     def _search(self):
-        if self.per_set > 1:
-            return self._search_sets()
         if not self.upper:
             return
-        T = self.params.time_limit
+        limit, kit = self.params.time_limit, self.per_set > 1
+        points = max(geo.vertex_count(g) for way in self.ways for g in way.choice.parts)
+        first = min(max(1.0, limit / 60, points / 80), LONGEST)
 
-        # 1) knapsack baseline on the real bed shape
-        self.knapsack(min(max(3.0, 0.12 * T), 20.0), self.ways[0])
+        # 1) from the middle, for no more than a third of a short search
+        low, high, n = 0, self.upper + 1, max(1, int(self.upper * (.35 if kit else .55)))
+        while high - low > max(1, .02 * self.upper) and self._elapsed() < .3 * limit:
+            if self._on_bed(n, min(first, .3 * limit)):
+                low = max(n, self.sets)
+            else:
+                high = n
+            step = (low + high) // 2 if high <= self.upper else low + (self.upper - low + 2) // 3
+            n = min(high - 1, max(low + 1, step))
 
-        # 2) "does N fit" probes with strip packing (rectangular beds)
-        if self.rect:
-            configs = [(axis, way) for way in self.ways for axis in ("x", "y")]
-            while len(self.best) < self.upper and self._remaining() > 1.0:
-                n = len(self.best) + 1
-                ok = False
-                for i, (axis, way) in enumerate(configs):
-                    rem = self._remaining()
-                    if rem <= 1.0:
-                        break
-                    # leave room for the remaining configs of this probe
-                    budget = max(2.0, min(rem, rem / (len(configs) - i) * 1.5, 0.35 * T))
-                    self._note(f"probe N={n} strip {axis.upper()} {way.name} ({budget:.0f}s)")
-                    if self.strip_fits(n, axis, way, budget):
-                        ok = True
-                        # put the winning config first for the next, larger N
-                        configs.insert(0, configs.pop(i))
-                        break
-                if not ok:
-                    break
+        # 2) as many as possible
+        for way in () if kit else self.fillings:
+            seconds = min(self._filling_time(way, points), .35 * limit, self._remaining())
+            if self.sets < self.upper and seconds > .05:
+                self.knapsack(seconds, way)
 
-        # 3) leftover time: knapsack with other rotation sets may still beat it
-        for way in self.ways[1:]:
-            if self._remaining() < 3.0 or len(self.best) >= self.upper:
-                break
-            self.knapsack(min(self._remaining(), 0.15 * T), way)
+        # 3) one more
+        budget = first
+        strips = [(axis, way) for way in self.strips for axis in "xy"] if self.rect else []
+        while self.sets < self.upper and self._remaining() > .05:
+            n, started = self.sets + 1, time.time()
+            if self._on_bed(n, budget):
+                # The next one is harder.
+                budget = max(first, min(budget, 1.5 * (time.time() - started)))
+                continue
+            if strips and budget > first:
+                axis, way = strips.pop(0)
+                found = self._try(n, axis, way, budget)
+                strips.insert(0 if found else len(strips), (axis, way))
+                if found:
+                    continue
+            if budget == LONGEST and time.time() - started < .1 * budget:
+                break       # the solver gives up at once, so there is nothing left to try
+            budget = min(2 * budget, LONGEST)
 
 
 def nest(part: BaseGeometry, bed: Polygon, params: NestParams,
