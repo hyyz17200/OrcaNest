@@ -60,26 +60,29 @@ def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
     t = np.asarray(triangles, dtype=np.int64)
     if len(v) == 0 or len(t) == 0:
         raise ValueError("empty mesh")
-    tri = v[t][:, :, :2]  # (M, 3, 2)
-    a, b, c = tri[:, 0], tri[:, 1], tri[:, 2]
+    v = v[:, :2]
+    a, b, c = (v[t[:, k]] for k in range(3))
     area2 = (b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (b[:, 1] - a[:, 1]) * (c[:, 0] - a[:, 0])
     up, down = area2 > 1e-10, area2 < -1e-10  # vertical faces project to nothing
     if _is_closed(t, len(v)):
         # A vertical line through a closed surface crosses it upwards as often
         # as downwards, so either side alone casts the whole shadow.
-        tri = tri[up if np.count_nonzero(up) <= np.count_nonzero(down) else down]
+        side = up if np.count_nonzero(up) <= np.count_nonzero(down) else down
     else:
-        tri = tri[up | down]
-    if len(tri) == 0:
+        side = up | down
+    if not side.any():
         raise ValueError("mesh has no XY extent")
-    rings = np.concatenate([tri, tri[:, :1]], axis=1)
-    polys = shapely.polygons(rings)
-    tiles = _tiles(tri.mean(axis=1), np.arange(len(tri)))
+
+    def shadow(tile):
+        # A polygon takes far more memory than its triangle, so only make those of one tile at a time.
+        return _union(shapely.polygons(v[t[tile]]))
+
+    tiles = _tiles((a + b + c) / 3, np.flatnonzero(side))
     if len(tiles) == 1:
-        shape = _union(polys)
+        shape = shadow(tiles[0])
     else:
         with ThreadPoolExecutor(_THREADS) as pool:
-            parts = list(pool.map(lambda tile: _union(polys[tile]), tiles))
+            parts = list(pool.map(shadow, tiles))
             while len(parts) > 1:   # neighbours stay adjacent, so merge in pairs
                 parts = list(pool.map(_union, [parts[k:k + 2] for k in range(0, len(parts), 2)]))
         shape = parts[0]

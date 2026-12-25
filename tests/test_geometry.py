@@ -98,7 +98,9 @@ def test_tiled_footprint_matches_plain_union(closed):
         assert not geo._is_closed(t, len(v))
     tri = v[t][:, :, :2]
     plain = geo.shapely.union_all(geo.shapely.polygons(np.concatenate([tri, tri[:, :1]], axis=1)))
-    with patch.object(geo, "_TILE", 200):
+    with patch.object(geo, "_TILE", 200), patch.object(geo.shapely, "polygons", wraps=geo.shapely.polygons) as made:
         tiled = geo.mesh_footprint(v, t)
+    sizes = [len(call.args[0]) for call in made.call_args_list]
+    assert max(sizes) <= 200 and sum(sizes) > 1000      # never a polygon for every triangle at once
     assert tiled.is_valid
     assert tiled.symmetric_difference(plain).area < 1e-3
