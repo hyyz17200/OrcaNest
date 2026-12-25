@@ -1,11 +1,12 @@
 import threading
+from types import SimpleNamespace
 
 import pytest
 import shapely
 from shapely.geometry import Polygon, box
 
 from orcanest import geometry as geo
-from orcanest import pipeline, validator
+from orcanest import nesting, pipeline, validator
 from orcanest.nesting import NestParams, nest
 from orcanest.project3mf import Bed, Placement
 from conftest import star_points
@@ -157,6 +158,17 @@ def test_layout_is_checked_with_the_outline_of_the_chosen_rotation():
     # Turned back, only the edge below the part counts.
     assert validator.check(fp, [Placement(0, 10, 6)], bed, 2, 0).min_edge == 1
     assert not validator.check(fp, [Placement(90, 10, 6), Placement(0, 60, 60)], bed, 2, 2).ok
+
+
+def test_long_runs_leave_enough_memory(monkeypatch):
+    nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams(time_limit=3600))
+    limits = []
+    monkeypatch.setattr(nester, "ir", SimpleNamespace(OptimizeParameters=nester.ir.OptimizeParameters,
+                                                      optimize=lambda instance, p: limits.append(p.time_limit)))
+    for free, budget in ((30e9, 1000), (3e9, 1000), (3e9, 40)):
+        monkeypatch.setattr(nesting, "free_memory", lambda: free)
+        nester._optimize(None, budget, None)
+    assert limits == [1000, 150, 40]
 
 
 def test_solver_threads_keep_the_language():

@@ -34,10 +34,15 @@ from shapely.geometry import Polygon
 from shapely.geometry.base import BaseGeometry
 
 from . import geometry as geo
+from ._compat import free_memory
 from .project3mf import Placement
 
 # Extra solver-side clearance (mm) so the exact-geometry validator never trips.
 SAFETY = 0.02
+
+# The solver only gives memory back at the end of a run, and until then
+# it takes up to this much more every second, in bytes.
+_GROWTH = 10e6
 
 
 class Cancelled(Exception):
@@ -253,7 +258,8 @@ class Nester:
             raise Cancelled()
         ir = self.ir
         p = ir.OptimizeParameters()
-        p.time_limit = max(0.05, min(float(budget), self._remaining()))
+        # A run may use half of the free memory. That only shortens very long ones.
+        p.time_limit = max(0.05, min(float(budget), self._remaining(), free_memory() / 2 / _GROWTH))
         p.verbosity_level = 0
 
         context = copy_context()    # the solver calls back from threads of its own

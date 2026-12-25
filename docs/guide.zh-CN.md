@@ -149,4 +149,6 @@ python -m orcanest 工程.3mf --list      # 列出对象 ID
 - 后台切片只在 Windows 上测试过。插件需要运行 `orca-slicer` 的权限，选「否」后 Orca 会停用插件。
 - 工程为“逐件打印（by object）”时会警告：该模式需要喷头间隙，不适合密排。旋转花瓶模式也会警告：逐层打印时 Orca 一盘只打印一件。
 - 点击「停止」后需等待当前求解子问题返回及最终校验完成。
+- 单次求解越久，占用内存越多。空闲内存少时，OrcaNest 会缩短特别长的单次求解，最长用时设为半小时以上时，搜索可能提前结束。
+- 应用后，Orca 自己要为每个副本每百万面占用约 200 MB 内存。模型面数很多、内存又不够时，先在 Orca 里右键模型，用「简化模型」减少面数。
 - PackingSolver 的扩展为 abi3 版本，依赖 `python3.dll`，而 Orca 内嵌 Python 只带 `python312.dll`；插件内附 CPython 3.12 官方 `python3.dll` 转发库（PSF 许可），仅在正常导入失败时启用（见 `_compat.py`）。
