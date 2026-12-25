@@ -124,6 +124,7 @@ python -m orcanest 工程.3mf --list      # 列出对象 ID
 | `orca_bridge.py` | 在 UI 线程复制网格与变换，使用稳定 ID 核对对象，在 Script 工作线程应用实例、撤销和切片 |
 | `project3mf.py` | 解析 Orca/Bambu 3MF（含 production 扩展的子模型文件、组件变换、零件类型、`printable_area`/`bed_exclude_area`）；写出副本 |
 | `supports.py` | 改写工程副本并在后台切片，从 G-code 提取每个朝向的支撑轮廓，核对路径与零件位置是否对应 |
+| `raster.py` | 把支撑路径画在 0.05 mm 的网格上，取得它们覆盖的区域 |
 | `clearance.py` | 校验各行预留值、估算外侧 Brim 和匹配已记住的零件 |
 | `tower.py` / `nozzles.py` | 推算擦拭塔的大小和位置，确定本盘的喷嘴能打到的范围 |
 | `geometry.py` | 将三角面投影到 XY 平面并求并集，合并各朝向的支撑，沿轮廓按预留值向外扩展，再为求解器简化 |

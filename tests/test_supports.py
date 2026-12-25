@@ -6,13 +6,14 @@ import os
 import re
 import threading
 import time
+import tracemalloc
 from types import SimpleNamespace as NS
 
 import numpy as np
 import pytest
 import shapely
 from shapely import affinity
-from shapely.geometry import LineString, Point, box
+from shapely.geometry import LineString, MultiLineString, Point, box
 
 from orcanest import geometry as geo
 from orcanest import supports
@@ -252,15 +253,31 @@ def test_gcode_that_cannot_be_read_is_refused():
         supports.read_gcode(re.sub(r"; .*printing object .*\n", "", GCODE).encode())
 
 
-def test_cover_contains_every_path():
-    rng = np.random.default_rng(5)
-    start = rng.uniform(0, 60, (300, 2))
-    paths = np.c_[start, start + rng.normal(0, 6, (300, 2)), rng.choice([.42, .5, .85], 300)]
-    paths[:20, 2:4] = paths[:20, :2]        # dots
-    area = supports.cover(paths)
-    exact = shapely.union_all([LineString([p[:2], p[2:4]]).buffer(p[4] / 2) if (p[:2] != p[2:4]).any()
-                               else Point(p[:2]).buffer(p[4] / 2) for p in paths])
-    assert area.buffer(1e-6).contains(exact) and exact.buffer(.2).contains(area)
+def test_outline_contains_model_and_support():
+    rng = np.random.default_rng(7)
+    model = Point(0, 0).buffer(30, quad_segs=64).difference(Point(4, 0).buffer(20, quad_segs=64))
+    start = rng.uniform(-45, 45, (60, 2))
+    paths = np.c_[start, start + rng.normal(0, 9, (60, 2)), rng.choice([.42, .8], 60)]
+    shape = supports.outline(model, paths)
+    lines = shapely.union_all([LineString([p[:2], p[2:4]]).buffer(p[4] / 2) for p in paths])
+    assert shape.buffer(3e-3).contains(model.union(lines)) and geo.vertex_count(shape) <= 1000
+    # What it has on top are narrow gaps, small holes and up to 0.2 mm around the edges.
+    closed = model.union(lines.buffer(.2 + 1.3).buffer(-1.3)).buffer(.55).buffer(-.55)
+    assert geo.drop_useless_holes(closed.buffer(.2), 25).contains(shape)
+
+
+@pytest.mark.parametrize("angle", [0, 30])
+def test_outline_of_many_layers_takes_little_memory(angle):
+    """0.7.1 took 100 s and 2 GB for a large part with lines like these."""
+    lines = affinity.rotate(MultiLineString([[(0, y), (60, y)] for y in np.arange(0, 60, 2.5)]), angle, origin=(0, 0))
+    layer = [[*line.coords[0], *line.coords[1], .42] for line in lines.geoms]
+    tracemalloc.start()
+    shape = supports.outline(Point(0, 0).buffer(5), np.tile(layer, (400, 1)))
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert peak < 30e6 and geo.vertex_count(shape) <= 1000
+    area = lines.convex_hull        # the lines are too close together for any part to fit in between
+    assert shape.contains(area.buffer(-1)) and area.union(Point(0, 0).buffer(5)).buffer(.6).contains(shape)
 
 
 def test_outline_closes_slits_but_keeps_useful_holes():

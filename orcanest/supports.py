@@ -32,6 +32,7 @@ from . import geometry as geo
 from .nesting import Cancelled
 from .project3mf import (MODEL_SETTINGS, PROJECT_SETTINGS, ROOT_MODEL, SHRINKAGE, _parse_config_xml,
                          format_transform, parse_transform)
+from .raster import CELL, Grid, close, shrink
 
 COPY = "copy.3mf"
 
@@ -41,7 +42,9 @@ _MATCH = 1.0          # walls may leave the projected model by this much, mm
 _EDGE = 0.5           # support this close to the edge of the bed may have been cut off by it, mm
 _POSES = 32           # per slice
 _FACES = 10_000_000   # triangles per slice, about 5 GB of memory
-_HOLE = 25.0          # smaller holes are of no use to any part, mm2
+_GAP = 1.25           # between the lines of the support, gaps up to twice as wide are of no use to any part, mm
+_SLIT = 0.5           # the same between a part and its support, mm
+_HOLE = 25.0          # and neither are smaller holes, mm2
 
 # None of this changes an object's support. Orca only trims support to make room
 # for a brim, so leaving brims out can only make an outline larger.
@@ -281,45 +284,22 @@ def _position(data: bytes, end: int) -> tuple[float, float]:
     return 0.0, 0.0
 
 
-def cover(paths: np.ndarray) -> BaseGeometry:
-    """The area under the support paths, never smaller than what is printed.
-
-    Support repeats on every layer. Sample the paths, keep each cell once, join
-    the cells of a row and grow those lines: far fewer shapes than one per path.
-    """
-    dx, dy, step, gap = 0.05, 0.1, 0.1, 6
-    shapes = []
-    widths = np.ceil(paths[:, 4] * 20 - 1e-6) / 20
-    for width in np.unique(widths):
-        s = paths[widths == width]
-        n = np.maximum(1, np.ceil(np.hypot(s[:, 2] - s[:, 0], s[:, 3] - s[:, 1]) / step)).astype(int)
-        path = np.repeat(np.arange(len(s)), n + 1)
-        t = ((np.arange(len(path)) - np.repeat(np.cumsum(n + 1) - (n + 1), n + 1)) / n[path])[:, None]
-        cells = np.floor((s[path, :2] * (1 - t) + s[path, 2:4] * t) / (dx, dy)).astype(np.int64)
-        low = cells.min(axis=0)
-        cells -= low
-        span = int(cells[:, 0].max()) + gap + 2     # lines never run on into the next row
-        keys = np.unique(cells[:, 1] * span + cells[:, 0])
-        first = np.flatnonzero(np.diff(keys, prepend=-2 * gap) > gap)
-        last = np.append(first[1:], len(keys)) - 1
-        x0, x1 = keys[first] % span + low[0], keys[last] % span + low[0] + 1
-        y = (keys[first] // span + low[1] + 0.5) * dy
-        lines = shapely.linestrings(np.stack([np.c_[x0 * dx, y], np.c_[x1 * dx, y]], axis=1))
-        # Paths are at most half a step and half a row away from these lines. Round
-        # ends are drawn as octagons, which have to contain the circle.
-        radius = (width / 2 + np.hypot(step, dy) / 2) / np.cos(np.pi / 8)
-        shapes += [shapely.buffer(shapely.multilinestrings(lines[k:k + 100]), radius, quad_segs=2)
-                   for k in range(0, len(lines), 100)]
-    return geo._union(shapes)
-
-
 def outline(model: BaseGeometry, paths: np.ndarray) -> BaseGeometry:
-    """Model and support as one shape, without slits and holes that no part could use."""
+    """Model and support as one shape, without slits and holes that no part could use.
+
+    It is never smaller than what is printed. Support may consist of millions of
+    paths that cover the same place on every layer, so they are drawn on a grid.
+    """
     if not len(paths):
         return model
-    shape = geo._union([model, cover(paths)])
-    # Closing slits with coarse arcs blunts sharp corners a little. Put them back.
-    shape = geo._union([shape, shape.buffer(0.5, quad_segs=2).buffer(-0.5, quad_segs=2)])
+    x, y = paths[:, 0:4:2], paths[:, 1:4:2]
+    x0, y0, x1, y1 = model.bounds
+    grid = Grid((min(x0, x.min()), min(y0, y.min()), max(x1, x.max()), max(y1, y.max())),
+                paths[:, 4].max() / 2 + _GAP + 0.25)
+    support = close(grid.strokes(paths), _GAP / CELL)
+    # The exact model joins in below. On the grid it is a little smaller, so that no steps show along its edges.
+    area = close(shrink(grid.fill(model), 1.5) | support, _SLIT / CELL)
+    shape = geo._union([model, *grid.rectangles(area)]).simplify(0)
     return geo.conservative_simplify(geo.drop_useless_holes(shape, _HOLE), max_vertices=1000, tol=0.02)
 
 

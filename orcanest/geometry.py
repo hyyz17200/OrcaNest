@@ -135,6 +135,7 @@ def conservative_simplify(g: BaseGeometry, max_vertices: int = 100, tol: float =
                                     for r in (p.exterior, *p.interiors)]))
     while True:
         s = g.simplify(tol, preserve_topology=True)
+        shapely.prepare(s)
         # grow only by how far the original actually sticks out (max at a vertex)
         outside = pts[~shapely.covers(s, pts)]
         grow = float(shapely.distance(s.boundary, outside).max()) + 1e-6 if len(outside) else 1e-6

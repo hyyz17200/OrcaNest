@@ -124,6 +124,7 @@ python -m orcanest project.3mf --list      # list the object IDs
 | `orca_bridge.py` | Copies meshes and transforms on the UI thread, identifies objects by their stable IDs, and applies, undoes and slices from the Script worker thread |
 | `project3mf.py` | Reads Orca and Bambu 3MF files, including the sub-model files of the production extension, component transforms, part types and `printable_area`/`bed_exclude_area`. Writes the copies |
 | `supports.py` | Prepares a copy of the project, slices it in the background, reads the outline of the supports in each direction from the G-code, and checks that the toolpaths match the positions of the parts |
+| `raster.py` | Draws the support paths on a 0.05 mm grid to find the area that they cover |
 | `clearance.py` | Checks the extra room, estimates outer brims and recognises remembered parts |
 | `tower.py` / `nozzles.py` | Works out the size and place of the prime tower, and which part of the bed the nozzles in use reach |
 | `geometry.py` | Projects the triangles onto the XY plane and merges them, combines the supports of all directions, expands the outlines by the extra room and simplifies them for the solver |
