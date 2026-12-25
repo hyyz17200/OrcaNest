@@ -127,3 +127,11 @@ def test_file_projection_roundtrip_with_reserve_and_exclusions(star_a1, tmp_path
         assert s.distance(job.bed.shape.exterior) >= 8.1 - .001
         assert all(s.distance(ob) >= 7.1 - .001 for ob in job.obstacles)
         assert all(s.distance(t) >= 12.2 - .001 for t in shapes[:i])
+
+
+def test_only_near_obstacles_count_and_all_of_them():
+    """The index that finds them must allow for the room of the part and of the obstacle."""
+    part, bed = box(40, 40, 50, 50), box(0, 0, 100, 100)
+    walls = [box(0, 0, 2, 100), box(53, 40, 55, 50), box(56, 40, 57, 50), box(40, 58, 50, 60), box(45, 45, 46, 46)]
+    report = validator.check_shapes([part], [1.0], bed, 2, 3, walls, (0, 0, 5, 0, 0))
+    assert [(v.kind, v.obstacle, v.value) for v in report.violations] == [("obstacle", 2, 0), ("obstacle", 4, -1)]

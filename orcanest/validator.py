@@ -78,7 +78,8 @@ def check_shapes(shapes: list[BaseGeometry], extras: list[float], bed: Polygon,
     obstacles = obstacles or []
     obstacle_clearances = obstacle_clearances or (0.0,) * len(obstacles)
     edge = bed.exterior
-    tree = STRtree(shapes)
+    tree, obstacle_tree = STRtree(shapes), STRtree(obstacles)
+    widest = max(obstacle_clearances, default=0.0)
     largest = max(extras)
     if len(shapes) > 1 and not preview_limit:
         rep.min_gap = shapes[0].distance(shapes[1]) - extras[0] - extras[1]
@@ -89,7 +90,9 @@ def check_shapes(shapes: list[BaseGeometry], extras: list[float], bed: Polygon,
         rep.min_edge = min(rep.min_edge, d)
         if not inside or d < margin - TOL:
             rep.violations.append(Violation("bed", (i,), d))
-        for k, ob in enumerate(obstacles):
+        # Those further away cannot be too close, and measuring them takes long with many detailed outlines.
+        for k in sorted(map(int, obstacle_tree.query(s, predicate="dwithin", distance=spacing + extra + widest))):
+            ob = obstacles[k]
             raw = s.distance(ob)
             d = raw - extra - obstacle_clearances[k]
             if d < spacing - TOL or (raw == 0 and s.intersection(ob).area > 1e-9):
