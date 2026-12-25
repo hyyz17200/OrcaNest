@@ -53,6 +53,7 @@ Limits:
 - An object that consists of many internal parts is a single row and moves as one. If your whole layout is one such object, split it in Orca first, or put a separate single part beside it and tick only that.
 - Added parts do not use holes inside kept parts.
 - Orca adds no copies of a cut object that is still linked to its other pieces, such as one cut with connectors. OrcaNest says so before the search.
+- With more than 50 kept parts, those that lie close together count as one area. New parts then do not reach into narrow gaps between them with a thin end.
 
 ### Window
 

@@ -273,3 +273,32 @@ def test_off_moves_the_instances_on_the_plate(plugin_mod):
     wait_closed(cap)
     assert not reg["errors"] and reg["notes"][0][1] == "OrcaNest：已排入 5 件"
     assert writes(reg) == [("object_set_instances", 6), *(("object_transform", n) for n in (0, 1, 3, 4, 5))]
+
+
+def test_many_kept_parts_become_few_obstacles(monkeypatch):
+    """The solver gets stuck on hundreds of them."""
+    from orcanest import pipeline
+    from orcanest.geometry import rotation_z
+    from orcanest.project3mf import BuildItem, Component, ObjectInfo, Scene
+
+    class Plate(Scene):
+        project_settings = {"printable_area": ["0x0", "256x0", "256x256", "0x256"]}
+
+        def _mesh(self, path, objectid):
+            return np.array([[-6., -6, 0], [6, -6, 0], [6, 6, 0], [-6, 6, 0]]), np.array([[0, 1, 2], [0, 2, 3]])
+
+    plate, items = Plate(), []
+    for k in range(14 * 14):
+        if k % 14 not in (6, 7) or k // 14 not in (6, 7):       # a gap in the middle, 30 mm wide
+            matrix = rotation_z(0)
+            matrix[:2, 3] = 12 + 14 * (k % 14), 12 + 14 * (k // 14)
+            items.append(BuildItem("1", matrix, ""))
+    plate.objects = {"1": ObjectInfo("1", "tile", [Component("", "m", np.eye(4))], {}, items)}
+    job = pipeline.prepare(plate, {"1": 1}, keep=True)
+    assert job.kept == len(job.obstacles) == 192 and len(job.solver_obstacles) == 2
+    assert not any(o.interiors for o in job.solver_obstacles)       # the solver would fill them
+    import shapely
+    blocked = shapely.union_all(job.solver_obstacles)
+    assert all(blocked.buffer(1e-6).contains(o) for o in job.obstacles) and not blocked.intersects(box(90, 90, 116, 116))
+    result = pipeline.run(job, pipeline.NestParams(max_count=4, spacing=2, margin=3, time_limit=5))
+    assert result.report.ok and result.count == 4

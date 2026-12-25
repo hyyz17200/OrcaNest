@@ -28,6 +28,11 @@ from .supports import Outline, Pose
 DEFAULT_BED = (256.0, 256.0)  # Bambu Lab A1, used only if the 3MF has no printer config
 
 
+# With hundreds of obstacles the solver finds nothing in its time. From this many kept parts on,
+# those that lie close together become one.
+_MANY = 50
+
+
 @dataclass
 class Job:
     project: Scene
@@ -203,9 +208,12 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
         bed = replace(bed, shape=bed.shared, shared=None)       # they need another nozzle, and Orca takes one for all
     # Holes in obstacles are never used (filled), and the outline is simplified
     # conservatively so the solver stays fast; validation uses the exact shapes.
-    solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(geo.reserved(o, r), float("inf")),
-                                            max_vertices=60)
-                  for o, r in zip(obstacles, obstacle_clearances)]
+    grown = [geo.reserved(o, r) for o, r in zip(obstacles, obstacle_clearances)]
+    if keep and len(grown) > _MANY:
+        # Half of the largest disc inside a new part, because more would also round off corners that are of use.
+        # This closes a few gaps that a thin handle could have used.
+        grown = geo.join_close(grown, min(geo.inner_radius(fp.solver) for fp in footprints) / 2, min_area)
+    solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(o, float("inf")), max_vertices=60) for o in grown]
     return Job(project, tuple(recipe), tuple(recipe.values()), tuple(footprints), bed, obstacles, solver_obs,
                tuple(obstacle_clearances), fixed_models,
                sum(item.printable for o in project.objects.values() for item in o.items) if keep else 0)
@@ -233,7 +241,9 @@ def _middle(job: Job, params: NestParams, placements: list[Placement]) -> tuple[
     # All moves that keep every corner on the bed and the group off the obstacles.
     inner = job.bed.shape.buffer(-params.margin - SAFETY, join_style="mitre")
     room = reduce(shapely.intersection, (translate(inner, -x, -y) for x, y in corners))
-    for obstacle, extra in zip(job.obstacles, job.obstacle_clearances):
+    # Kept parts can be many. Their simplified outlines are enough here, and include the extra room.
+    obstacles = [(o, 0.0) for o in job.solver_obstacles] if job.kept else zip(job.obstacles, job.obstacle_clearances)
+    for obstacle, extra in obstacles:
         keep = shapely.get_coordinates(geo.reserved(obstacle.convex_hull, params.spacing + extra + SAFETY))
         room = room.difference(shapely.multipoints((keep[:, None] - corners).reshape(-1, 2)).convex_hull)
     if room.is_empty:

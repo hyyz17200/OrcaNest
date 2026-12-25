@@ -12,8 +12,9 @@ import numpy as np
 import shapely
 from shapely import affinity
 from shapely.errors import GEOSException
-from shapely.geometry import MultiPolygon, Polygon
+from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.geometry.base import BaseGeometry
+from shapely.ops import polylabel
 
 # Tiny morphological closing radius (mm) that seals float pinholes between
 # projected triangles. Closing only ever grows the shape, so it is safe.
@@ -184,6 +185,30 @@ def reserved(g: BaseGeometry, distance: float) -> BaseGeometry:
         return g
     # Keep chord error small compared to the solver's 0.02 mm safety allowance.
     return g.buffer(distance, quad_segs=max(16, math.ceil(8 * math.sqrt(distance))))
+
+
+def inner_radius(g: BaseGeometry) -> float:
+    """About the radius of the largest disc inside."""
+    p = max(_polygons(g), key=lambda p: p.area)
+    return polylabel(p, .1).distance(p.boundary)
+
+
+def join_close(shapes: list[BaseGeometry], radius: float, min_hole_area: float) -> list[BaseGeometry]:
+    """Fill small holes and the gaps that a disc of this radius cannot enter. The result covers all shapes and has no holes."""
+    whole = _union([g.simplify(.05).buffer(.05, join_style="mitre") for g in shapes])     # fewer points, never smaller
+    return _cut_open(drop_useless_holes(_union([whole, whole.buffer(radius).buffer(-radius)]), min_hole_area))
+
+
+def _cut_open(g: BaseGeometry) -> list[Polygon]:
+    """The same area in pieces without holes."""
+    out = []
+    for p in _polygons(g):
+        if p.interiors:
+            x, (x0, y0, x1, y1) = p.interiors[0].centroid.x, p.bounds
+            out += _cut_open(p.intersection(box(x0, y0, x, y1))) + _cut_open(p.intersection(box(x, y0, x1, y1)))
+        else:
+            out.append(p)
+    return out
 
 
 def ring_points(ring, ccw: bool = True) -> list[tuple[float, float]]:
