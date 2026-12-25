@@ -138,6 +138,8 @@ In `model_settings.config`, it updates the `model_instance` entries of plate 1, 
 It deletes `plate_N.gcode`, `.md5` and `plate_N.json`, empties `gcode_file` and clears the plate data in `slice_info.config`.
 Meshes, scale and orientation (instance matrix = Rz(θ) · original matrix), materials, filaments and process settings are kept.
 
+If you change the search, `python tools/benchmark.py` shows how many parts it places after 1 s, 5 s and at the end in 18 cases. `--source` takes OrcaNest from another folder, so you can compare two versions. Run both on the same computer.
+
 ## Known limits
 
 - OrcaNest uses the origin and the prime tower position of the current plate. It avoids other printable objects on the plate, excluded areas of the bed and the clumping detection area if that is enabled. Orca checks the latter against the convex hull of each part, so a part cannot reach around its corner. Unlock a locked plate first. The command line always works on plate 1.
