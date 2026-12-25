@@ -27,7 +27,7 @@ def export(path, objects, settings=None, plates=2):
     for n, (name, matrices) in enumerate(objects):
         items += [f'  <item objectid="{2 * n + 2}" p:UUID="x" transform="{format_transform(m)}" printable="1"/>'
                   for m in matrices]
-        config.append(f'<object id="{2 * n + 2}"><metadata key="name" value="{name}"/><metadata key="brim_type" value="outer_only"/>'
+        config.append(f'<object id="{2 * n + 2}"><metadata key="name" value="{name}"/><metadata key="brim_type" value="outer_only"/><metadata key="sparse_infill_density" value="40%"/>'
                       f'<metadata key="support_type" value="tree(auto)"/><part id="1" subtype="normal_part"/></object>')
     for n in range(plates):
         config.append(f'<plate><metadata key="plater_id" value="{n + 1}"/><metadata key="print_sequence" value="by object"/>'
@@ -39,7 +39,7 @@ def export(path, objects, settings=None, plates=2):
         z.writestr("Metadata/model_settings.config", "\n".join(config))
         z.writestr("Metadata/brim_ear_points.txt", "2 1")
         z.writestr("Metadata/project_settings.config", json.dumps(
-            {"brim_type": "auto_brim", "enable_support": "1", "independent_support_layer_height": "1",
+            {"brim_type": "auto_brim", "enable_support": "1", "independent_support_layer_height": "1", "sparse_infill_density": "15%",
              "different_settings_to_system": ["enable_support", "", ""], "post_process": ["upload.exe"], **(settings or {})}))
 
 

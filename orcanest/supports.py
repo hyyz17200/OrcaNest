@@ -47,11 +47,13 @@ _SLIT = 0.5           # the same between a part and its support, mm
 _HOLE = 25.0          # and neither are smaller holes, mm2
 
 # None of this changes an object's support. Orca only trims support to make room
-# for a brim, so leaving brims out can only make an outline larger.
+# for a brim, so leaving brims out can only make an outline larger. Infill is
+# left out because it takes a lot of memory and plays no part in it at all.
 _SETTINGS = {
     "brim_type": "no_brim", "enable_prime_tower": "0", "print_sequence": "by layer", "skirt_loops": "0",
     "timelapse_type": "0", "reduce_crossing_wall": "0", "enable_arc_fitting": "0", "post_process": [],
     "gcode_label_objects": "1", "exclude_object": "0", "gcode_add_line_number": "0", "gcode_comments": "0",
+    "sparse_infill_density": "0%",
 }
 
 

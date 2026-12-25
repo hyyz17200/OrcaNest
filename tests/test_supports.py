@@ -128,9 +128,11 @@ def test_copy_is_rewritten_for_one_plate(lab):
     settings = json.loads(files["Metadata/project_settings.config"])
     assert settings["different_settings_to_system"] == ["", "", ""] and settings["post_process"] == []
     assert settings["brim_type"] == "no_brim" and settings["enable_support"] == "1"
+    assert settings["sparse_infill_density"] == "0%"
     assert settings["independent_support_layer_height"] == "0"
     config = files["Metadata/model_settings.config"].decode()
-    assert "brim_type" not in config and config.count('key="support_type"') == 2 and "assemble" not in config
+    assert "brim_type" not in config and "infill" not in config
+    assert config.count('key="support_type"') == 2 and "assemble" not in config
     assert config.count("<plate>") == 1 and re.search(r'"plater_id" value="1"', config)
     assert config.count("<model_instance>") == 3 and '"print_sequence" value="by layer"' in config
     command = job.slicer.commands[0]
