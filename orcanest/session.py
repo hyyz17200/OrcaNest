@@ -120,7 +120,7 @@ class Session:
         if self.busy:
             self.post({"type": "error", "message": tr("OrcaNest is busy. Wait, or press Stop.", "OrcaNest 正在运算，请稍候或先停止")})
             return
-        self._cancel.clear()
+        self._cancel = threading.Event()    # the solver may still be busy with a search that was stopped
 
         def run():
             try:

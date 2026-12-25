@@ -1400,6 +1400,34 @@ def test_stale_result_is_not_restored(plugin_mod, change):
     wait_closed(cap)
 
 
+def test_a_stopped_search_stays_stopped(plugin_mod, monkeypatch):
+    """Its solver may still be running when the next search starts."""
+    cap, win, reg = opened(plugin_mod)
+    session = cap.active.session
+    session.join()
+    from orcanest.nesting import Nester
+    events = []
+
+    def search(solver):
+        events.append(solver.cancel)
+        solver.cancel.wait(.3)
+
+    monkeypatch.setattr(Nester, "_search", search)
+    send = win.kw["on_message"]
+    for k in range(2):
+        send(dict(type="start", **REQUEST))
+        while len(events) == k:
+            time.sleep(.01)
+        send({"type": "cancel"})
+        session.join()
+    assert len(events) == 2 and all(e.is_set() for e in events)
+    send(dict(type="start", **REQUEST))
+    session.join()
+    assert [e.is_set() for e in events] == [True, True, False]
+    win.close()
+    wait_closed(cap)
+
+
 def test_closing_during_search_keeps_the_best_layout(plugin_mod, monkeypatch):
     cap, win, reg = opened(plugin_mod)
     cap.active.session.join()

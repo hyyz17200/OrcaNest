@@ -59,6 +59,40 @@ def test_cancel_returns_best_so_far():
     assert any("stopped" in line for line in res.log)
 
 
+def test_stop_does_not_wait_for_the_solver(monkeypatch):
+    seen, late, cancel = [], threading.Event(), threading.Event()
+    nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams(), cancel=cancel, on_layout=seen.append)
+    go_on = threading.Event()
+
+    def optimize(instance, p):
+        p.new_solution_callback(SimpleNamespace(solution=1))
+        cancel.set()
+        go_on.wait(5)       # no solution for a while, as in a hard case
+        with pytest.raises(nesting._Stop):
+            p.new_solution_callback(SimpleNamespace(solution=2))
+        late.set()
+
+    monkeypatch.setattr(nester, "ir", SimpleNamespace(OptimizeParameters=nester.ir.OptimizeParameters, optimize=optimize))
+    with pytest.raises(nesting.Cancelled):
+        nester._optimize(None, 60, lambda n: nester._improve([Placement(0, 0, 0)] * n, "test"))
+    assert not go_on.is_set() and len(nester.best) == 1
+    go_on.set()
+    assert late.wait(5) and [len(s) for s in seen] == [1]
+
+
+def test_solver_errors_reach_the_search(monkeypatch):
+    nester = nesting.Nester(box(0, 0, 9, 9), box(0, 0, 99, 99), NestParams())
+
+    def optimize(error, p):
+        raise error
+
+    monkeypatch.setattr(nester, "ir", SimpleNamespace(OptimizeParameters=nester.ir.OptimizeParameters, optimize=optimize))
+    nester._optimize(RuntimeError("bad outline"), 1, None)      # this step is skipped
+    assert "solver error: bad outline" in nester.log[-1]
+    with pytest.raises(ValueError):
+        nester._optimize(ValueError("a mistake of ours"), 1, None)
+
+
 def test_validator_detects_and_legalize_fixes():
     part = box(0, 0, 10, 10)
     bed = box(0, 0, 100, 100)

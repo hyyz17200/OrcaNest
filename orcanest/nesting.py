@@ -263,22 +263,36 @@ class Nester:
         p.verbosity_level = 0
 
         context = copy_context()    # the solver calls back from threads of its own
+        publishing, finished, errors = threading.Lock(), threading.Event(), []
 
         def cb(output):
-            if self.cancel.is_set():
-                raise _Stop()
-            if context.copy().run(on_solution, output.solution):
-                raise _Stop()
+            with publishing:
+                if self.cancel.is_set() or context.copy().run(on_solution, output.solution):
+                    raise _Stop()
 
+        def solve():
+            try:
+                ir.optimize(instance, p)
+            except _Stop:
+                pass
+            except Exception as e:
+                errors.append(e)
+            finished.set()
+
+        # The solver cannot be interrupted between two solutions. After Stop
+        # it runs out in a thread of its own, and nothing it finds then counts.
         p.new_solution_callback = cb
-        try:
-            ir.optimize(instance, p)
-        except _Stop:
-            pass
-        except RuntimeError as e:   # solver-internal geometry failure: skip this config
-            self._note(f"solver error: {str(e)[-120:]}")
+        threading.Thread(target=solve, name="OrcaNest solver", daemon=True).start()
+        while not finished.wait(.05):
+            if self.cancel.is_set():
+                break
         if self.cancel.is_set():
-            raise Cancelled()
+            with publishing:    # a layout on its way still counts
+                raise Cancelled()
+        for e in errors:
+            if not isinstance(e, RuntimeError):
+                raise e
+            self._note(f"solver error: {str(e)[-120:]}")    # solver-internal geometry failure: skip this config
 
     @staticmethod
     def _items(solution) -> list[Placement]:

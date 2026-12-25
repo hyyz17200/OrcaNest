@@ -148,7 +148,7 @@ Meshes, scale and orientation (instance matrix = Rz(θ) · original matrix), mat
 - Printers with two nozzles are only checked by slicing in Orca, not on real hardware.
 - Slicing in the background is only tested on Windows. OrcaNest needs permission to run `orca-slicer`. If you choose No, Orca disables the plugin.
 - OrcaNest warns about projects that print by object. The toolhead needs clearance there, which a dense layout does not leave. It also warns about spiral vase mode, where Orca prints only one part per plate unless it prints by object.
-- After you click **Stop**, the current step of the search and the final checks still have to finish.
+- After you click **Stop**, only the final checks still have to finish. The solver ends its current step in the background and keeps the processor busy until then.
 - The longer a single step of the search runs, the more memory it takes. If free memory is short, OrcaNest cuts very long steps. A search with a limit of half an hour or more may then end early.
 - After you apply the layout, Orca itself needs about 200 MB for every copy and million faces. If your model has very many faces and memory is short, right-click it in Orca and reduce them with **Simplify Model** first.
 - PackingSolver is an abi3 build and depends on `python3.dll`, while the Python in Orca only comes with `python312.dll`. OrcaNest includes the official CPython 3.12 forwarder `python3.dll` (PSF license) and uses it only if the normal import fails (see `_compat.py`).
