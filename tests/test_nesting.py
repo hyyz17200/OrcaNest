@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 import shapely
-from shapely.geometry import Polygon, box
+from shapely.geometry import Point, Polygon, box
 
 from orcanest import geometry as geo
 from orcanest import nesting, pipeline, validator
@@ -258,16 +258,37 @@ def pretend(monkeypatch, nester, fits):
 
 
 def test_search_starts_in_the_middle_and_then_asks_for_one_more(monkeypatch):
-    part, bed = box(0, 0, 18, 18), box(0, 0, 206, 206)
+    part, bed = box(0, 0, 18, 18), box(0, 0, 200, 200)
     nester = nesting.Nester(part, bed, NestParams(max_count=1000, time_limit=60))
-    asked = pretend(monkeypatch, nester, 87)
-    assert nester.upper == 102 and len(nester.run().placements) == 87
+    asked = pretend(monkeypatch, nester, 80)
+    assert nester.upper == 96 and len(nester.run().placements) == 80
     start = [n for where, n, _ in asked[:asked.index(("0/180", 0, .5))]]
-    assert start == [56, 72, 82, 89, 85, 87]
+    assert start == [52, 67, 77, 84, 80, 82, 81]
     assert [a[0] for a in asked if not a[1]] == ["0/180", "90deg", "free"]
     # Twice as long after every no, with strips from the second one on.
-    assert asked[len(start) + 3:] == [("bed", 88, 1), ("bed", 88, 2), ("x 0/180", 88, 2), ("bed", 88, 4), ("y 0/180", 88, 4),
-                                      ("bed", 88, 8), ("x 90deg", 88, 8), ("bed", 88, 16), ("y 90deg", 88, 9)]
+    assert asked[len(start) + 3:] == [("bed", 81, 1), ("bed", 81, 2), ("x 0/180", 81, 2), ("bed", 81, 4), ("y 0/180", 81, 4),
+                                      ("bed", 81, 8), ("x 90deg", 81, 8), ("bed", 81, 16), ("y 90deg", 81, 8)]
+
+
+def test_many_parts_try_the_knapsack_early(monkeypatch):
+    nester = nesting.Nester(box(0, 0, 18, 18), box(0, 0, 306, 306), NestParams(max_count=1000, time_limit=60))
+    asked = pretend(monkeypatch, nester, 200)
+    nester.run()
+    assert [n for _, n, _ in asked[:3]] == [125, 0, 160] and asked[1][0] == "0/180"
+    assert [a[0] for a in asked if not a[1]] == ["0/180", "90deg", "free"]
+
+
+def test_knapsack_gets_the_time_that_it_needs():
+    disc = Point(0, 0).buffer(7.5, quad_segs=16)
+    def times(part, limit):
+        nester = nesting.Nester(part, box(0, 0, 256, 256), NestParams(max_count=1000, time_limit=limit))
+        nester.t0, nester.deadline = nesting.time.time(), nesting.time.time() + limit
+        return [round(nester._filling_time(way), 1) for way in nester.fillings]
+    # Measured: the first layout with 64 points comes after 2 s, after 6 s with four directions.
+    half, quarter, free = times(disc, 120)
+    assert 2.5 < half < 5 and 6 < quarter <= 10 and free == 0
+    assert times(disc, 2) == [0, 0, 0]          # nothing would come of it
+    assert times(box(0, 0, 18, 18), 120) == [.5, .8, 1]
 
 
 def test_long_searches_keep_questions_short(monkeypatch):
@@ -298,6 +319,21 @@ def test_repeated_question_gives_the_real_angles(monkeypatch):
             assert {round(p.angle) % 360 for p in nester.best} <= set(angles or (0, 90, 180, 270))
             report = validator.check(hook, nester.best, bed, 2, 3, [obstacle])
             assert report.ok and report.count == 4, report.violations
+
+
+def test_no_question_is_asked_twice(monkeypatch):
+    part, seen = box(0, 0, 60, 10), []
+    for angles in ((), (0,), (90, 270)):
+        nester = nesting.Nester([nesting.Choice((part,), (angles,))], box(0, 0, 100, 100), NestParams())
+        monkeypatch.setattr(nester, "_builder", lambda *a, turn, more: seen.append((turn, round(more, 6))))
+        monkeypatch.setattr(nester, "_optimize", lambda *a: None)
+        seen.clear()
+        for _ in range(9):
+            nester.bed_fits(4, nester.ways[0], 1)
+        assert len(set(seen)) == 9 and max(more for _, more in seen) < .001
+        # With more time the solver gets further on the same way.
+        nester.bed_fits(4, nester.ways[0], 2)
+        assert seen[-1][1] == 0
 
 
 def test_parts_that_lie_askew_are_put_upright():

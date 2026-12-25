@@ -24,7 +24,6 @@ from .i18n import count_text, tr
 
 import threading
 import time
-from collections import Counter
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Callable
@@ -172,7 +171,7 @@ class Nester:
         self.ways = ways(choices, sets[1:2] or sets)    # for the question about the bed, the last success first
         self.strips = ways(choices, sets[:2])
         self.fillings = ways(choices, sets)
-        self.asked = Counter()
+        self.asked = {}         # the turns and seconds of earlier questions
         # Parts that lie askew in the project pack badly in steps of 90 degrees.
         # The solver gets them upright, if they may be turned by any angle.
         self.upright = [0.0 if own or len(sets) == 1 else geo.upright(g) for g, own in zip(choices[0].parts, choices[0].angles)]
@@ -251,9 +250,11 @@ class Nester:
                 except Exception:
                     pass
 
-    def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None, turn: int = 0):
+    def _builder(self, objective, bin_shape, way: Way, copies, aspect: float | None = None, turn: int = 0,
+                 more: float = 0.0):
         """``aspect`` is the height / width of a box to keep small, away from the bed and its obstacles.
-        The solver gets all parts turned by ``turn``, and ``_items`` needs to know that."""
+        The solver gets all parts turned by ``turn``, and ``_items`` needs to know that.
+        ``more`` is added to the space between them."""
         ir = self.ir
         b = ir.InstanceBuilder()
         b.set_objective(objective)
@@ -271,7 +272,7 @@ class Nester:
             b.add_item_type(items if len(items) > 1 else items[0],
                             allowed_rotations=[(a, a, False) for a in own] or way.rotations,
                             profit=profit, copies=int(copies * quantity))
-        b.set_item_item_minimum_spacing(self.params.spacing + SAFETY)
+        b.set_item_item_minimum_spacing(self.params.spacing + SAFETY + more)
         return b.build()
 
     def _optimize(self, instance, budget: float, on_solution):
@@ -347,11 +348,15 @@ class Nester:
         """Do exactly n copies or sets fit on the bed? The solver only answers a yes."""
         # The same question would get the same answer again, and the solver's
         # random numbers cannot be changed from here. Turned parts lead its
-        # local search along another way to the same layouts.
-        turn = self.asked[way.name, n] * way.turn % 360
-        self.asked[way.name, n] += 1
+        # local search along another way to the same layouts. So does a
+        # ten-thousandth of a millimetre more between them, which is only used
+        # where the solver would not get more time than before.
+        earlier = self.asked.setdefault((way.name, n), [])
+        turn = len(earlier) * way.turn % 360
+        more = 1e-4 * sum(t == turn and seconds >= .9 * budget for t, seconds in earlier)
+        earlier.append((turn, budget))
         try:
-            inst = self._builder(self.Objective.Feasibility, self._bed_shape(), way, n, turn=turn)
+            inst = self._builder(self.Objective.Feasibility, self._bed_shape(), way, n, turn=turn, more=more)
         except RuntimeError as e:
             self._note(f"instance error: {str(e)[-120:]}")
             return False
@@ -447,15 +452,25 @@ class Nester:
                 return True
         return False
 
-    def _filling_time(self, way: Way, points: int) -> float:
-        """How long a knapsack run needs for nearly all that it is good for. It takes seconds
-        to find a first layout of outlines with many points."""
+    def _filling_time(self, way: Way) -> float:
+        """How long a knapsack run needs for nearly all that it is good for. 0 if there is not enough time."""
+        limit, points = self.params.time_limit, max(map(geo.vertex_count, way.choice.parts))
         low, high, _ = way.rotations[0] if way.rotations else (0, 0, False)
         if low != high:
-            return 1.0 if points <= 50 else 0.0     # any angle
-        if len(way.rotations) == 4:
-            return min(max(.8, points / 28, self.upper * points / 1800), 3.5)
-        return max(.5, points / 50)
+            return min(1.0, .35 * limit, self._remaining()) if points <= 50 else 0.0    # any angle
+        # Nothing comes before the first layout, which takes seconds for many parts with many points.
+        turns = len(way.rotations) or max(map(len, way.choice.angles))
+        first = self.upper * points * turns / 14000
+        if turns <= 2:
+            seconds = min(max(.5, points / 50, 1.6 * first), .6 * limit, self._remaining())
+        else:
+            seconds = min(max(.8, points / 28, 1.6 * first), .35 * limit, max(3.5, limit / 12), self._remaining())
+        return seconds if seconds > first else 0.0
+
+    def _fill(self, way: Way):
+        seconds = self._filling_time(way)
+        if self.sets < self.upper and seconds > .05:
+            self.knapsack(seconds, way)
 
     def _search(self):
         if not self.upper:
@@ -465,20 +480,23 @@ class Nester:
         first = min(max(1.0, limit / 60, points / 80), LONGEST)
 
         # 1) from the middle, for no more than a third of a short search
+        fillings = [] if kit else list(self.fillings)
         low, high, n = 0, self.upper + 1, max(1, int(self.upper * (.35 if kit else .55)))
         while high - low > max(1, .02 * self.upper) and self._elapsed() < .3 * limit:
             if self._on_bed(n, min(first, .3 * limit)):
                 low = max(n, self.sets)
             else:
                 high = n
+            if fillings and self.upper > 100 and len(fillings) == len(self.fillings):
+                self._fill(fillings.pop(0))     # with many parts, this is hard to beat
+                low = max(low, self.sets)
+                high = high if high > low else self.upper + 1
             step = (low + high) // 2 if high <= self.upper else low + (self.upper - low + 2) // 3
             n = min(high - 1, max(low + 1, step))
 
         # 2) as many as possible
-        for way in () if kit else self.fillings:
-            seconds = min(self._filling_time(way, points), .35 * limit, self._remaining())
-            if self.sets < self.upper and seconds > .05:
-                self.knapsack(seconds, way)
+        for way in fillings:
+            self._fill(way)
 
         # 3) one more
         budget = first
