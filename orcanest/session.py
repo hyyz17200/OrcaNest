@@ -308,8 +308,9 @@ class Session:
             raise RuntimeError(str(exc) + tr("\nClear Advanced > Keep clear of supports to go without.",
                                              "\n可以取消勾选「高级」里的「避让支撑」再排版。")) from exc
         self.outlines.update((key, found[pose]) for key, pose in missing.items())
-        self.post({"type": "log", "line": tr(f"Support outlines · {len(missing)} poses · {time.time() - started:.1f} s",
-                                             f"支撑轮廓 · {len(missing)} 个朝向 · 用时 {time.time() - started:.1f} 秒")})
+        self.post({"type": "log", "line": tr(
+            f"Support outlines · {len(missing)} poses · {copy.slices} slices · {time.time() - started:.1f} s",
+            f"支撑轮廓 · {len(missing)} 个朝向 · 切片 {copy.slices} 次 · 用时 {time.time() - started:.1f} 秒")})
 
     def _clipped(self, recipe, outlines) -> list[str]:
         notes = []

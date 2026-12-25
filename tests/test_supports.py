@@ -17,6 +17,7 @@ from shapely.geometry import LineString, MultiLineString, Point, box
 
 from orcanest import geometry as geo
 from orcanest import supports
+from orcanest._compat import free_memory
 from orcanest.nesting import Cancelled
 from orcanest.project3mf import Bed, parse_transform
 from orcanest.supports import Copy, Extractor, Outline, Pose, SliceError
@@ -192,12 +193,27 @@ def test_pose_without_recognisable_walls_is_never_taken_for_unsupported(lab):
     assert len(job.slicer.runs) == 2    # once more on its own before giving up
 
 
-def test_large_projects_are_split(lab, monkeypatch):
+@pytest.mark.parametrize("name, value", [("_FACES", 40), ("free_memory", lambda: 40 * 700 / .6)])
+def test_large_projects_are_split(lab, monkeypatch, name, value):
     job = lab({"body": (BODY, branch), "pin": (PIN, branch)})
     poses = [Pose(oid, 0, a) for oid in job.project.objects for a in (0, 90, 180, 270)]
-    monkeypatch.setattr(supports, "_FACES", 40)     # twelve per pose
+    monkeypatch.setattr(supports, name, value)      # twelve triangles per pose
     assert set(job.extract(poses)) == set(poses)
-    assert [len(run) for run in job.slicer.runs] == [3, 3, 2]
+    assert [len(run) for run in job.slicer.runs] == [3, 3, 2] and job.copy.slices == 3
+
+
+@pytest.mark.parametrize("need, runs", [(1, [8]), (2.5, [8, 4, 2, 2, 2, 2]), (12, [8, 4, 2, *[1] * 8])])
+def test_poses_are_split_when_memory_runs_short(lab, monkeypatch, need, runs):
+    """Few triangles can take a lot as well. It shows only while slicing, and a single pose must do anyway."""
+    job = lab({"body": (BODY, branch), "pin": (PIN, branch)})
+    monkeypatch.setattr(supports, "free_memory", lambda: (16 - need * job.slicer.busy) * 2 ** 30)
+    poses = [Pose(oid, 0, a) for oid in job.project.objects for a in (0, 90, 180, 270)]
+    assert set(job.extract(poses)) == set(poses)
+    assert [len(run) for run in job.slicer.runs] == runs
+
+
+def test_free_memory():
+    assert 2 ** 26 < free_memory() < 2 ** 46
 
 
 def test_stop_ends_the_slicer(lab):

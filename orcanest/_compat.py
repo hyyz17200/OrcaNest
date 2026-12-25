@@ -9,6 +9,7 @@ the DLL search path - only when the normal import fails.
 
 from __future__ import annotations
 
+import ctypes
 import os
 import platform
 import sys
@@ -61,3 +62,13 @@ def program() -> str:
         # An AppImage is mounted under another path every time.
         return os.environ.get("APPIMAGE") or os.path.realpath("/proc/self/exe")
     return sys.executable
+
+
+def free_memory() -> int:
+    """How many bytes a program can take before the computer has to swap."""
+    if os.name == "nt":
+        status = (ctypes.c_ulonglong * 8)(64)       # MEMORYSTATUSEX, which starts with its own size
+        ctypes.windll.kernel32.GlobalMemoryStatusEx(status)
+        return min(status[2], status[4])            # of the RAM, and of RAM and page file together
+    # Not known without reading files or running programs, so expect one half of the RAM.
+    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // 2

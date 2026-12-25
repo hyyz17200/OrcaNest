@@ -29,6 +29,7 @@ from shapely import affinity
 from shapely.geometry.base import BaseGeometry
 
 from . import geometry as geo
+from ._compat import free_memory
 from .nesting import Cancelled
 from .project3mf import (MODEL_SETTINGS, PROJECT_SETTINGS, ROOT_MODEL, SHRINKAGE, _parse_config_xml,
                          format_transform, parse_transform)
@@ -41,7 +42,9 @@ _PITCH = 3.0          # between the centres of stacked poses, so that their wall
 _MATCH = 1.0          # walls may leave the projected model by this much, mm
 _EDGE = 0.5           # support this close to the edge of the bed may have been cut off by it, mm
 _POSES = 32           # per slice
-_FACES = 10_000_000   # triangles per slice, about 5 GB of memory
+_FACES = 10_000_000   # triangles per slice
+_FACE = 700           # bytes that Orca needs for each of them
+_SHARE = 0.6          # of the free memory that slicing may take
 _GAP = 1.25           # between the lines of the support, gaps up to twice as wide are of no use to any part, mm
 _SLIT = 0.5           # the same between a part and its support, mm
 _HOLE = 25.0          # and neither are smaller holes, mm2
@@ -76,6 +79,10 @@ class SliceError(RuntimeError):
     pass
 
 
+class TooMuch(SliceError):
+    """Slicing so many poses at once would use up the memory."""
+
+
 def workspace(storage: str) -> tempfile.TemporaryDirectory:
     """A folder for one extraction. Also clears what a crash may have left behind."""
     for entry in os.scandir(storage):
@@ -91,6 +98,7 @@ class Copy:
 
     def __init__(self, path: str, project, exe: str, cancel):
         self.path, self.project, self.exe, self.cancel = path, project, exe, cancel
+        self.slices = 0
         self.folder = os.path.dirname(path)
         with zipfile.ZipFile(path) as z:
             self.root = z.read(ROOT_MODEL).decode("utf-8")
@@ -189,6 +197,7 @@ class Copy:
 
     def slice(self, spots: dict[Pose, tuple[float, float]]) -> bytes:
         """G-code of these poses alone, with their origins at the given spots."""
+        self.slices += 1
         self._write(spots)
         data, result = os.path.join(self.folder, "data"), os.path.join(self.folder, "plate_1.gcode")
         os.makedirs(data, exist_ok=True)
@@ -200,13 +209,14 @@ class Copy:
         flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
         with open(log, "wb") as out:
             # Orca compares the declared permission with ``executable`` character by character.
+            enough = (1 - _SHARE) * free_memory() if len(spots) > 1 else 0
             process = subprocess.Popen(command, executable=self.exe, cwd=self.folder, stdin=subprocess.DEVNULL,
                                        stdout=out, stderr=subprocess.STDOUT, creationflags=flags)
             while process.poll() is None:
-                if self.cancel.wait(0.1):
+                if (stop := self.cancel.wait(0.1)) or free_memory() < enough:
                     process.kill()
                     process.wait()
-                    raise Cancelled()
+                    raise Cancelled() if stop else TooMuch()
         if process.returncode or not os.path.exists(result):
             raise SliceError(_reason(log) or f"OrcaSlicer {process.returncode}")
         with open(result, "rb") as file:
@@ -392,13 +402,14 @@ class Extractor:
             x0, y0, x1, y1 = self.models[pose].bounds
             return max(x1 - x0, y1 - y0)
 
+        most, limit = _POSES, min(_FACES, _SHARE * free_memory() / _FACE)
         result, alone = {}, {}
         groups = [sorted(self.models, key=size, reverse=True)]   # large parts need the middle most
         while groups:
             group, spots, taken, total = groups.pop(), {}, set(), 0
             for pose in group:
                 total += faces[pose.oid]
-                if spots and (len(spots) == _POSES or total > _FACES):
+                if spots and (len(spots) == most or total > limit):
                     break
                 shift, xy = self._spot(self.models[pose], taken)
                 if xy is not None:
@@ -418,6 +429,8 @@ class Extractor:
                     raise self._named(poses[0], exc) from exc
                 half = len(poses) // 2      # find the pose that fails
                 groups += [poses[half:], poses[:half]]
+                if isinstance(exc, TooMuch):
+                    most = half
                 continue
             for pose, xy in spots.items():
                 if pose in found and self._inside(found[pose], xy):

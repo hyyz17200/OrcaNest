@@ -47,7 +47,7 @@ Optimize again after changing parts or settings. If you close the window without
 Parts with supports, enforced support layers or a raft have a **support** tag next to their name. When you click **Optimize**, OrcaNest does this:
 
 1. **Export a copy of the project.** Orca pauses for a few seconds, or about 10 s for large models. The copy includes unsaved changes. Your project stays as it is.
-2. **Slice it in the background** with your own OrcaSlicer, to get the outline of the supports in each direction. Five kinds of parts in 16 directions take about 20 s, a model with 1.93 million faces in 4 directions about 45 s. This does not use up search time.
+2. **Slice it in the background** with your own OrcaSlicer, to get the outline of the supports in each direction. Five kinds of parts in 16 directions take about 20 s, a model with 1.93 million faces in 4 directions about 45 s. This does not use up search time. If free memory is short, OrcaNest slices fewer directions at a time, which takes longer.
 3. **Search.** In the preview, solid colours are the model and translucent areas are its supports. Each copy is checked with the real outline for its own angle.
 
 Good to know:

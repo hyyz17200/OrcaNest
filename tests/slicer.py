@@ -68,6 +68,12 @@ class Slicer:
         self.returncode = 0
         self.hang = False
         self.killed = False
+        self.polls = 0          # it takes this many before a slice is done
+
+    @property
+    def busy(self):
+        """How many parts are being sliced right now."""
+        return len(self.runs[-1]) if self.polls > 0 and not self.killed else 0
 
     def __call__(self, command, **options):
         assert options["executable"] == command[0]
@@ -88,7 +94,7 @@ class Slicer:
         settings = json.loads(files["Metadata/project_settings.config"])
         self.scale = 100 / float(settings.get("filament_shrink", ["100%"])[0].strip("%"))
         self.offset = [float(v) for v in settings.get("extruder_offset", ["0x0"])[-1].split("x")]
-        self.returncode = 0
+        self.returncode, self.killed, self.polls = 0, False, 2
         if self.fails(printed):
             self.returncode = 1
             options["stdout"].write(b"[error]\t[12:00] ignored\n[2026] [error]   the mesh is broken\nfound error, exit\n")
@@ -99,7 +105,8 @@ class Slicer:
         return self
 
     def poll(self):
-        return None if self.hang and not self.killed else self.returncode
+        self.polls -= 1
+        return None if (self.hang or self.polls > 0) and not self.killed else self.returncode
 
     def kill(self):
         self.killed = True
