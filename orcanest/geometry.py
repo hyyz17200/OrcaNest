@@ -43,13 +43,19 @@ def _tiles(centres: np.ndarray, index: np.ndarray) -> list[np.ndarray]:
 
 def _union(polys) -> BaseGeometry:
     try:
-        return shapely.union_all(polys)
+        whole = shapely.union_all(polys)
+        # GEOS may leave out a piece without an error, and the exact check uses the same outline.
+        # Prepared geometry must not be shared between threads. Every call makes its own.
+        room = whole.buffer(1e-4, quad_segs=1)
+        shapely.prepare(room)
+        if shapely.covers(room, polys).all():
+            return whole
     except GEOSException as exc:
         if "TopologyException" not in str(exc):
             raise
-        # Nearly coincident projected edges can break floating-point noding.
-        # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
-        return shapely.union_all(polys, grid_size=1e-6)
+    # Nearly coincident projected edges can break floating-point noding.
+    # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
+    return shapely.union_all(polys, grid_size=1e-6)
 
 
 def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:

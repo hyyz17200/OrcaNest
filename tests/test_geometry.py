@@ -1,12 +1,14 @@
 import math
+import os
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 from shapely.errors import GEOSException
 from shapely.geometry import Polygon
 
 from orcanest import geometry as geo
-from conftest import prism, star_points
+from conftest import FIXTURES, prism, star_points
 
 
 @pytest.mark.parametrize("retry", [False, True])
@@ -29,6 +31,41 @@ def test_footprint_keeps_concavity_and_hole(retry):
     assert abs(fp.area - star.area) < 0.05
     assert fp.area < 0.6 * star.convex_hull.area
     assert len(geo.polygons(fp)[0].interiors) == 1
+
+
+@pytest.mark.parametrize("name", ["union_lost_0.7mm2", "union_lost_25mm2", "union_lost_88mm2"])
+def test_footprint_covers_every_triangle(name):
+    """GEOS 3.14.1 leaves out a piece of these random meshes, without an error."""
+    with np.load(os.path.join(FIXTURES, name + ".npz")) as mesh:
+        v, t = mesh["vertices"], mesh["triangles"]
+    whole = geo.shapely.union_all(geo.shapely.polygons(v[t][:, :, :2]), grid_size=1e-6)
+    footprint = geo.mesh_footprint(v, t)
+    assert whole.difference(footprint.buffer(1e-3)).area < 1e-3
+    assert footprint.difference(whole.buffer(1e-2)).area < 1e-3
+
+
+@pytest.mark.parametrize("tile, broken", [(4000, 1), (4, 1), (4, 1000)])
+def test_a_union_that_lacks_a_piece_is_repeated(monkeypatch, tile, broken):
+    """Whatever GEOS does with the cases above: in the only union, in a tile and in every merge."""
+    v, t = prism(star_points())
+    right = geo.mesh_footprint(v, t)
+    union, lost, repeated = geo.shapely.union_all, [], []
+
+    def lossy(polys, grid_size=None):
+        whole = union(polys, grid_size=grid_size)
+        if grid_size is not None:
+            repeated.append(grid_size)
+        elif len(lost) < broken:
+            lost.append(1)
+            x0, y0, x1, y1 = whole.bounds
+            return whole.difference(Polygon([(x0, y0), ((x0 + x1) / 2, y0), ((x0 + x1) / 2, y1), (x0, y1)]))
+        return whole
+
+    monkeypatch.setattr(geo, "_TILE", tile)
+    monkeypatch.setattr(geo.shapely, "union_all", lossy)
+    footprint = geo.mesh_footprint(v, t)
+    assert lost and repeated == [1e-6] * len(lost)
+    assert footprint.symmetric_difference(right).area < 1e-3
 
 
 def test_footprint_of_tilted_mesh_is_projection():
