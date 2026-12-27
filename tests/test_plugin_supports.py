@@ -3,9 +3,12 @@
 import json
 import math
 
+import numpy as np
 import pytest
+from shapely import affinity
 from shapely.geometry import box
 
+from orcanest.geometry import rotation_z
 from slicer import Slicer, drawn
 from test_plugin import _wait, add_model, open_window, opened, plugin_mod, until, wait_closed  # noqa: F401
 
@@ -382,4 +385,62 @@ def test_reserves_from_before_are_asked_about_once(orca, tmp_path):
     close(cap, win)
     assert "clearances" not in json.loads(reg["config"])
     win, send = reopen(0, False)
+    close(cap, win)
+
+
+BAR = box(-100, -10, 100, 10)
+
+
+def bar(orca):
+    """The square as a bar of 200 mm, without a turn. ``pose`` changes the matrix that Orca gives."""
+    pkg, reg = orca
+    reg["vertices"][:, :2] = [[-100, -10], [100, -10], [100, 10], [-100, 10]]
+    reg["instances"][0].rotation = lambda: (0, 0, 0)
+    reg["items"][0]["rotation_deg"] = [0, 0, 0]
+
+    def pose(linear):
+        reg["matrix"][:3, :3] = linear
+        scale = float(np.linalg.norm(linear[:, 0]))
+        reg["instances"][0].scaling_factor = lambda: (scale,) * 3
+        reg["items"][0]["scale"] = [scale] * 3
+        reg["slicer"].parts["square"] = affinity.scale(BAR, scale, scale, origin=(0, 0)), lambda angle: [[(0, 0), (5, 0)]]
+
+    pose(np.eye(3))
+    return reg, pose
+
+
+def test_a_slightly_larger_part_gets_its_own_outline(orca):
+    """4 µm on each side. With the outline from before, the exact check took 2.996 mm for 3 mm."""
+    from orcanest import validator
+    from orcanest.project3mf import Placement
+    reg, pose = bar(orca)
+    cap, win, reg = opened(orca)
+    for scale in 1, 1.00004:
+        pose(np.eye(3) * scale)
+        close(cap, win)
+        win = open_window(cap, reg)
+        session = cap.active.session
+        session.join()
+        assert start(cap, win, **request(max_count=1, hold=True)), "sliced for every size"
+        job = session.result.job
+        # Its left edge is 3 mm from the edge of the bed at 100 %, so 2.996 mm at 100.004 %.
+        report = validator.check(job.footprints, [Placement(0, 103, 100)], job.bed.shape, 1, 3)
+        assert report.ok is (scale == 1) and report.min_edge == pytest.approx(3 - 100 * (scale - 1), abs=1e-6)
+    close(cap, win)
+
+
+def test_noise_and_quarter_turns_need_no_new_slice(orca):
+    reg, pose = bar(orca)
+    cap, win, reg = opened(orca)
+    cap.active.session.join()
+    assert start(cap, win, **request(max_count=1))
+    noise = np.random.default_rng(1)
+    for angle in 0, 90, 180, 270:
+        for size in 0, 1e-9:
+            close(cap, win)
+            pose(rotation_z(angle)[:3, :3] + noise.uniform(-size, size, (3, 3)))
+            win = open_window(cap, reg)
+            cap.active.session.join()
+            assert not start(cap, win, **request(max_count=1)), (angle, size)
+    assert len(reg["slicer"].runs) == 1
     close(cap, win)

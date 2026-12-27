@@ -348,7 +348,7 @@ class LiveProject(Scene):
         turn = matrix[:3, :3] @ np.linalg.inv(first)
         # Tree support takes its grid from the object's first instance. Quarter turns leave it unchanged.
         grid = [] if np.allclose(turn, np.round(turn), rtol=0, atol=1e-4) else first.ravel()
-        numbers = np.round(np.concatenate([matrix[:3, :3].ravel(), matrix[2:3, 3], grid]), 4) + 0.0
+        numbers = np.concatenate([np.round([*matrix[:3, :3].ravel(), *grid], 6), np.round(matrix[2:3, 3], 4)]) + 0.0
         return (self.supported[pose.oid] or (self._unshared, pose.oid), self.prints_tower, self.shrinkage,
                 tuple(numbers.tolist()))
 
