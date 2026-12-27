@@ -45,9 +45,9 @@ To install by hand, download the `.whl` from [Releases](https://github.com/hyyz1
 3. Check the quantity per set and click **Optimize**. Stop whenever the result is good enough, or use **Continue** to add the currently selected search time.
 4. Click **Apply** or **Apply and slice**.
 
-With supports, **Optimize** first pauses Orca for a few seconds to export a copy of the project, then slices it in the background. That usually takes less than a minute. The outlines are kept until you quit Orca, so changing quantities or spacing does not slice again.
+With supports, **Optimize** first pauses Orca for a few seconds to export a copy of the project, then slices it in the background. That usually takes less than a minute. The support outlines are kept until you quit Orca, so changing quantities or spacing does not slice again. Parts with painted support or variable layer height are sliced again in each new window.
 
-Progress shows **30 parts (was 18)**, this round's time on the right and **Last find 5 min ago** below. Kits show sets; filling gaps highlights additions and dims the retained layout-object count. Hover for total parts, quantity change and percentages. A reduction marks the original count in orange, with neutral application buttons and no default Enter action; the tooltip identifies losses. Previews update at most once a second. The log keeps key stages, complete warnings and errors, and one final timing summary per round; technical search traces stay in debug records. Support outlines, including painted support and variable layer height, are reused within the same modal window; hidden inputs are regenerated in a new window.
+Progress shows **30 parts (was 18)**, this round's time on the right and **Last find 5 min ago** below. Kits show sets; filling gaps highlights additions and dims the retained layout-object count. Hover for total parts, quantity change and percentages. A reduction marks the original count in orange, with neutral application buttons and no default Enter action; the tooltip identifies losses. Previews update at most once a second. The log keeps key stages, complete warnings and errors, and one final timing summary per round; technical search traces stay in debug records.
 
 ## Good to know
 
