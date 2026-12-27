@@ -82,8 +82,9 @@ def test_turned_copies_share_one_projection(calls, pose, shrink):
     other = [backwards.local("0", i) for i in reversed(order)][::-1]
     for i in order:
         assert shapely.hausdorff_distance(found[i], direct(plate, "0", i)) < 1e-6
-        # It makes no difference which copy asks first.
-        assert shapely.hausdorff_distance(found[i], other[i]) < 1e-9
+        # It makes no difference which copy asks first. A union that is repeated on the 1e-6 mm grid
+        # moves corners by up to that much, and rounding on Linux may lead there from one side only.
+        assert shapely.hausdorff_distance(found[i], other[i]) < 2e-6
 
 
 def test_a_part_that_is_not_turned_keeps_its_outline():
