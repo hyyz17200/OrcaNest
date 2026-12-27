@@ -8,6 +8,7 @@ files, configs, materials and everything else are copied unchanged.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -171,20 +172,37 @@ class Scene:
 
     def world_mesh(self, oid: str, instance: int = 0, solid_only: bool = True):
         """Vertices (world coords) and triangles of one instance of an object."""
-        obj = self.objects[oid]
-        item = obj.items[instance]
+        return self.placed_mesh(oid, self.objects[oid].items[instance].transform, solid_only)
+
+    def placed_mesh(self, oid: str, transform: np.ndarray, solid_only: bool = True):
+        """Vertices and triangles of an object under any matrix."""
         vs, ts, off = [], [], 0
-        for c in obj.components:
-            if solid_only and obj.parts.get(c.objectid, "normal_part") != "normal_part":
-                continue  # modifiers, negative volumes, support blockers/enforcers
+        for c in self._components(oid, solid_only):
             v, t = self._mesh(c.path, c.objectid)
-            m = item.transform @ c.transform
+            m = transform @ c.transform
             vs.append(v @ m[:3, :3].T + m[:3, 3])
             ts.append(t + off)
             off += len(v)
-        if not vs:
-            raise ValueError(f"object {oid} has no solid parts")
         return np.vstack(vs), np.vstack(ts)
+
+    def mesh_key(self, oid: str) -> str:
+        """The same for all objects whose solid parts have equal meshes in equal places."""
+        digest = hashlib.sha256()
+        for c in self._components(oid):
+            arrays = [np.ascontiguousarray(a) for a in (c.transform, *self._mesh(c.path, c.objectid))]
+            digest.update(repr([(a.shape, a.dtype.str) for a in arrays]).encode())
+            for array in arrays:
+                digest.update(array)
+        return digest.hexdigest()
+
+    def _components(self, oid: str, solid_only: bool = True) -> list[Component]:
+        obj = self.objects[oid]
+        # Not modifiers, negative volumes, support blockers/enforcers
+        found = [c for c in obj.components
+                 if not solid_only or obj.parts.get(c.objectid, "normal_part") == "normal_part"]
+        if not found:
+            raise ValueError(f"object {oid} has no solid parts")
+        return found
 
     # ------------------------------------------------------------ writing
 

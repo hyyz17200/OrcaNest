@@ -230,12 +230,12 @@ class Session:
 
     # -------------------------------------------------------------- actions
     def load(self, project: Scene, path: str, config: dict, temporary: dict, last: Session | None = None,
-             outlines: dict | None = None):
+             outlines: dict | None = None, projected: pipeline.SharedOutlines | None = None):
         """``last`` is the previous window's session, if it was closed without applying.
 
         Its result is offered again only while the project, plate and printer
         settings are exactly the same. Nothing else could be applied safely.
-        ``outlines`` keeps support outlines from one window to the next.
+        ``outlines`` keeps support outlines from one window to the next, ``projected`` those of the parts.
         """
         if outlines is not None:
             self.outlines = outlines
@@ -245,7 +245,7 @@ class Session:
         else:
             last = None
         self.project = project
-        self.projections = pipeline.Projections(project)
+        self.projections = pipeline.Projections(project, projected)
         self._spawn(self._load, path, config, temporary, last)
 
     def discard(self):

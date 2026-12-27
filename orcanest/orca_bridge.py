@@ -278,7 +278,7 @@ class LiveProject(Scene):
                 mesh = volume.mesh()
                 # Orca exports views into native storage. Never carry those views into a solver thread.
                 self.meshes[key] = (mesh.vertices().copy(), mesh.triangles().copy())
-                info.components.append(Component("", key, volume.matrix()))
+                info.components.append(Component("", key, volume.matrix().copy()))
             if not info.components:
                 continue
             self.objects[oid] = info

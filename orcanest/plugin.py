@@ -21,6 +21,7 @@ class OrcaNestScript(orca.script.ScriptPluginCapabilityBase):
         self.active = None
         self.temporary_clearances = {}
         self.outlines = {}  # support outlines, as long as Orca runs
+        self.projected = None  # outlines of the parts themselves, just as long
         self.last = None  # session of a window closed without applying
         self.undo = None  # the newest applied layout's undo link
 
@@ -112,7 +113,10 @@ class Window:
     def __init__(self, capability, language):
         with quiet_imports():
             from . import orca_bridge  # noqa: F401, for the methods below
+            from .pipeline import SharedOutlines
             from .session import Session
+        if capability.projected is None:
+            capability.projected = SharedOutlines()
         self.language = language
         self.lang_zh = chinese.get()
         self.capability = capability
@@ -211,7 +215,7 @@ class Window:
                 self.session.read_seconds += time.perf_counter() - started
                 self.post({"type": "init", "params": self.params.copy(), "column": self.view.get("column", 0)})
                 self.session.load(project, self.path, self.config, self.capability.temporary_clearances,
-                                  self.last, self.capability.outlines)
+                                  self.last, self.capability.outlines, self.capability.projected)
                 self.last = self.capability.last = None
             elif kind == "preferences":
                 self.params.update(preferences(msg.get("params")))

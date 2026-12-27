@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from .i18n import tr
 
+import itertools
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -13,7 +14,7 @@ from typing import Callable
 import numpy as np
 import shapely
 from shapely import shortest_line
-from shapely.affinity import translate
+from shapely.affinity import affine_transform, translate
 from shapely.geometry import Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import nearest_points
@@ -131,23 +132,88 @@ def resolve_bed(project: Scene, bed: Bed | None = None,
     return Bed(box(0, 0, *DEFAULT_BED)), "default"
 
 
+class SharedOutlines:
+    """Projected outlines, for every window as long as Orca runs. Copies that differ by a turn around Z share one.
+
+    ``pose`` is what decides on the outline of a mesh: the X and Y rows of its matrix, as one complex
+    number for each axis of the part. A turn around Z then is a factor of length 1.
+    """
+    LIMIT = 200
+    TOLERANCE = 1e-8    # of the size of a pose. Matrices from a 3MF carry noise of about 1e-9.
+
+    def __init__(self):
+        self._known = []    # mesh, pose, outline and when it was last used, the oldest first
+        self._clock = itertools.count()
+        self._lock = threading.Lock()
+        self._projecting = threading.Lock()
+
+    def get(self, mesh: str, pose: np.ndarray, project: Callable[[np.ndarray], BaseGeometry]) -> tuple[BaseGeometry, complex]:
+        """An outline and the turn that it still needs. ``project`` makes a missing one."""
+        if found := self._find(mesh, pose):
+            return found
+        # The search and the preview often miss the same outline at the same time. Only one of them works it out.
+        with self._projecting:
+            if found := self._find(mesh, pose):
+                return found
+            # Take the turn out with the first axis that is not close to upright.
+            size = np.abs(pose)
+            lead = pose[np.argmax(size >= .1 * size.max())]
+            plain = pose * (lead / abs(lead)).conjugate()
+            outline = project(plain)
+            with self._lock:
+                self._known.append([mesh, plain, outline, next(self._clock)])
+                if len(self._known) > self.LIMIT:
+                    del self._known[min(range(len(self._known)), key=lambda k: self._known[k][3])]
+            # Not the turn from above. Its last bit may differ, and a restored result would no longer match.
+            return outline, self._turn(plain, pose)
+
+    @staticmethod
+    def _turn(plain, pose):
+        """The turn that fits best, so no axis has to be chosen here."""
+        fit = np.vdot(plain, pose)
+        return fit / abs(fit) if fit else 1
+
+    def _find(self, mesh, pose):
+        with self._lock:
+            # The oldest match, so that a pose always gets the same outline.
+            for known in self._known:
+                other, plain, outline, _ = known
+                if other == mesh:
+                    turn = self._turn(plain, pose)
+                    if np.all(np.abs(pose - turn * plain) <= self.TOLERANCE * np.abs(plain).max()):
+                        known[3] = next(self._clock)
+                        return outline, turn
+        return None
+
+
 class Projections:
-    """One immutable scene per window. Reuse projections for translated copies."""
-    def __init__(self, project: Scene):
+    """One immutable scene per window. Reuse projections for moved and turned copies."""
+    def __init__(self, project: Scene, shared: SharedOutlines | None = None):
         self.project = project
+        self.shared = SharedOutlines() if shared is None else shared
         # Orca enlarges every instance about its origin to make up for shrinkage.
         self.scale = 100 / project.shrinkage[0]
         self.cache = {}
+        self._meshes = {}
         self._world = {}
 
     def local(self, oid, i):
         transform = self.project.objects[oid].items[i].transform
-        key = (oid, transform[:2, :3].tobytes())
+        if oid not in self._meshes:
+            self._meshes[oid] = self.project.mesh_key(oid)
+        key = (self._meshes[oid], transform[:2, :3].tobytes())
         if key not in self.cache:
-            v, t = self.project.world_mesh(oid, i)
-            v[:, :2] = (v[:, :2] - transform[:2, 3]) * self.scale
-            self.cache[key] = geo.mesh_footprint(v, t)
+            pose = (transform[0, :3] + 1j * transform[1, :3]) * self.scale
+            outline, turn = self.shared.get(self._meshes[oid], pose, lambda plain: self._project(oid, plain))
+            if turn != 1:
+                outline = affine_transform(outline, (turn.real, -turn.imag, turn.imag, turn.real, 0, 0))
+            self.cache.setdefault(key, outline)     # the preview tells outlines apart by identity
         return self.cache[key]
+
+    def _project(self, oid, pose):
+        matrix = np.eye(4)      # heights do not matter here
+        matrix[:2, :3] = pose.real, pose.imag
+        return geo.mesh_footprint(*self.project.placed_mesh(oid, matrix))
 
     def world(self, oid, i):
         key = (oid, i)
