@@ -245,11 +245,13 @@ def solved(plugin_mod):
     session = cap.active.session
     assert _wait(win, "loaded")["objects"][0]["eligible"]
     session.join()
-    reg["vertices"][:] = 0  # solver must own a copy
     win.kw["on_message"]({"type": "start", "recipe": {"42": 1},
                           "params": {"max_count": 12, "time_limit": 2}})
+    vertices = reg["vertices"].copy()
+    reg["vertices"][:] = 0  # after the fresh preflight, solver must own a copy
     result = _wait(win, "result")
     session.join()
+    reg["vertices"][:] = vertices
     assert "<svg" in _wait(win, "preview")["svg"]
     assert result["count"] == len(result["poses"]) == 12 and result["valid"]
     return cap, win, reg
@@ -308,7 +310,8 @@ assert platform.node() and not sys.dont_write_bytecode
     assert done.returncode == 0, done.stderr
 
 
-def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
+def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch, caplog):
+    caplog.set_level("DEBUG", logger="orcanest.solver")
     cap, win, reg = opened(plugin_mod)
     session = cap.active.session
     session.join()
@@ -331,12 +334,15 @@ def test_live_burst_before_stop_and_final_validation(plugin_mod, monkeypatch):
     try:
         assert waiting.wait(3)
         assert session.busy and session.result is None
-        assert any(m["type"] == "log" and "当前最佳" in m["line"] for m in win.posted)
+        until(lambda: any(m["type"] == "progress" for m in win.posted))
+        assert not any(m["type"] == "log" and "当前最佳" in m["line"] for m in win.posted)
+        assert "当前最佳" in caplog.text
         preview = _wait(win, "preview")
         assert 'id="part"' in preview["svg"] and 'id="copies"' in preview["svg"]
         snapshots = [m["poses"] for m in win.posted if m["type"] == "progress"]
-        assert [len(p) for p in snapshots] == [1, 15, 70]       # checked before anyone sees them
-        assert any("精确校验后保留 70 件" in m["line"] for m in win.posted if m["type"] == "log")
+        assert [len(p) for p in snapshots] == [70]       # display is batched after every exact check
+        assert not any("精确校验后保留 70 件" in m["line"] for m in win.posted if m["type"] == "log")
+        assert "精确校验后保留 70 件" in caplog.text
         assert len(reg["items"]) == 1
     finally:
         send({"type": "cancel"})
@@ -832,7 +838,8 @@ AUTOMATIC = dict(filament_map_mode="Auto For Flush", filament_map=[1])
     (AUTOMATIC, (15, 61), "只有右喷嘴能打到全部零件"),
     (dict(filament_map_mode="Manual", filament_map=[1]), (9, 55), ""),
 ])
-def test_parts_lie_where_the_nozzle_reaches(plugin_mod, grouping, x, note):
+def test_parts_lie_where_the_nozzle_reaches(plugin_mod, grouping, x, note, caplog):
+    caplog.set_level("DEBUG", logger="orcanest.solver")
     reg = plugin_mod[1]
     reg.update(settings=TWO_NOZZLES, grouping=grouping)
     cap, win, reg = solved(plugin_mod)      # four columns, too wide for the area that both nozzles reach
@@ -842,7 +849,8 @@ def test_parts_lie_where_the_nozzle_reaches(plugin_mod, grouping, x, note):
     assert (min(s[0] for s in shapes), max(s[2] for s in shapes)) == pytest.approx(x, abs=.1)
     assert _wait(win, "result")["cap"] == note
     log = [m["line"] for m in win.posted if m["type"] == "log"]
-    assert (note in log) == bool(note) and any("喷嘴可达范围" in line for line in log)
+    assert (note in log) == bool(note) and not any("喷嘴可达范围" in line for line in log)
+    assert "喷嘴可达范围" in caplog.text
     # Another grouping does not make the layout stale, as long as the area stays the same.
     before, kinds = cap.active.session.project, {}
     win.close()
@@ -883,7 +891,7 @@ def test_margin_grows_with_the_skirt(plugin_mod):
     add_model(pkg, reg, 7, "near the edge", 8, 6, [(3.5, 97)])
     cap, win, reg = solved(plugin_mod)
     note, session = "边距按 4 mm 计算，否则裙边会超出热床", cap.active.session
-    assert _wait(win, "result")["cap"] == note and note in [m["line"] for m in win.posted if m["type"] == "log"]
+    assert _wait(win, "result")["cap"] == note and note in [line for m in win.posted if m["type"] == "log" for line in m["line"].splitlines()]
     limit = _wait(win, "preview")["svg"].split('fill="none"')[0].rsplit('d="', 1)[1]       # the dashed line
     assert session.result.params.margin == 4 and "252" in limit and "253" not in limit
     win.kw["on_message"](dict(type="inspect", revision=1, params={"margin": 3}))
@@ -1349,7 +1357,8 @@ def test_window_language_and_worker_messages(plugin_mod, language, zh):
     if not zh:
         assert not re.search(r"[一-鿿]", html + json.dumps(win.posted, ensure_ascii=False))
     assert ("逐件打印" if zh else "prints by object") in _wait(win, "loaded")["warnings"][0]
-    assert ("校验后" if zh else "Validated") in [m["line"] for m in win.posted if m["type"] == "log"][-1]
+    summary = [m["line"] for m in win.posted if m["type"] == "log"][-1]
+    assert ("已完成 · 12 件 · 耗时 ·" if zh else "Done · 12 parts · Time ·") in summary
     win.kw["on_message"](dict(type="apply", recipe={}, params={}))
     assert ("重新优化" if zh else "Optimize again") in win.posted[-1]["message"]
     win.close()

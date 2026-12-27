@@ -20,10 +20,12 @@ from shapely.ops import nearest_points
 
 from . import geometry as geo
 from . import clearance, validator
+from . import outcome
 from .nesting import SAFETY, Choice, LayoutFn, NestParams, Nester
 from .project3mf import Bed, Placement, Scene, has_support, nested_path
 from .settings import truthy
 from .supports import Outline, Pose
+from .timing import Timings
 
 DEFAULT_BED = (256.0, 256.0)  # Bambu Lab A1, used only if the 3MF has no printer config
 
@@ -44,7 +46,8 @@ class Job:
     solver_obstacles: list[BaseGeometry] = field(default_factory=list)   # simplified supersets
     obstacle_clearances: tuple[float, ...] = ()
     fixed_models: dict[int, BaseGeometry] = field(default_factory=dict)  # obstacles that include support
-    kept: int = 0       # parts that were on the plate before and stay, if the layout only adds to them
+    kept: int = 0       # retained printable layout objects (instances), never inferred mesh body counts
+    fixed_clipped: bool = False
 
     @property
     def footprint(self):
@@ -66,6 +69,11 @@ class JobResult:
     history: list[tuple[float, int]]
     log: list[str] = field(default_factory=list)
     area_sets: int = 0
+    baseline: outcome.Baseline | None = None
+    search: dict = field(default_factory=dict)
+    source: str = "search"
+    solve_elapsed: float = 0.0
+    timings: dict = field(default_factory=dict)
 
     @property
     def count(self) -> int:
@@ -216,7 +224,8 @@ def prepare(project: Scene, object_id: str | dict[str, int], bed_size: tuple[flo
     solver_obs = [geo.conservative_simplify(geo.drop_useless_holes(o, float("inf")), max_vertices=60) for o in grown]
     return Job(project, tuple(recipe), tuple(recipe.values()), tuple(footprints), bed, obstacles, solver_obs,
                tuple(obstacle_clearances), fixed_models,
-               sum(item.printable for o in project.objects.values() for item in o.items) if keep else 0)
+               sum(item.printable for o in project.objects.values() for item in o.items) if keep else 0,
+               any(outline.clipped for pose, outline in outlines.items() if keep or pose.oid not in recipe))
 
 
 def _choices(footprints) -> list[Choice]:
@@ -271,35 +280,80 @@ def run(job: Job, params: NestParams,
         on_progress: Callable[[int, float, str], None] | None = None,
         cancel: threading.Event | None = None,
         on_layout: LayoutFn | None = None,
-        on_log: Callable[[str], None] | None = None) -> JobResult:
+        on_log: Callable[[str], None] | None = None, *, incumbent: list[Placement] | None = None,
+        search: dict | None = None, baseline: outcome.Baseline | None = None,
+        timings: Timings | None = None, on_ready=None, wait_for_solver=False, on_phase=None) -> JobResult:
     t0 = time.time()
-    rules = dict(clearances=tuple(fp.clearance for fp in job.footprints), obstacle_clearances=job.obstacle_clearances,
-                 hull_free=job.bed.hull_free)
+    timings = timings or Timings()
+    rules = outcome.rules(job)
 
     def valid(placements):
-        return validator.legalize(job.footprints, placements, job.bed.shape, params.spacing, params.margin,
-                                  job.obstacles, job.quantities, **rules)
+        with timings.measure("validation"):
+            return validator.legalize(job.footprints, placements, job.bed.shape, params.spacing, params.margin,
+                                      job.obstacles, job.quantities, **rules)
 
-    nester = Nester(_choices(job.footprints), job.bed.shape, params, job.solver_obstacles, on_progress, cancel, on_layout,
-                    job.quantities, on_log, lambda placements: valid(placements)[0], give_up=bool(job.kept))
-    res = nester.run()
+    with timings.measure("validation"):
+        current = outcome.assess(job, params)
+        baseline = baseline or current
+        seed, source = (current.placements, "current") if current.valid and not job.kept else ([], "search")
+        if incumbent and len(incumbent) > len(seed) and outcome.verified(job, params, incumbent):
+            seed, source = incumbent, "previous"
+    seed = list(seed)
+    checked_before = timings.seconds.get("validation", 0.0)
+
+    def publish(placements):
+        if "first_valid" not in timings.milestones:
+            timings.mark("first_valid")
+        if not hasattr(publish, "count") or len(placements) > publish.count:
+            timings.mark("best_valid")
+            publish.count = len(placements)
+        if on_layout:
+            on_layout(placements)
+
+    with timings.measure("solver_setup"):
+        nester = Nester(_choices(job.footprints), job.bed.shape, params, job.solver_obstacles, on_progress, cancel, publish,
+                        job.quantities, on_log, lambda placements: valid(placements)[0], give_up=bool(job.kept),
+                        incumbent=seed, search=search)
+    try:
+        if wait_for_solver and nester.needs_search:
+            with timings.measure("wait"):
+                nester.reserve((lambda: on_phase("wait")) if on_phase else None)
+        if on_ready:
+            on_ready(seed, baseline, nester._elapsed)
+        nester.t0 = time.time()
+        nester.deadline = nester.t0 + params.time_limit
+        res = nester.run()
+    finally:
+        nester.release_reservation()
+    timings.add("solve", res.elapsed - (timings.seconds.get("validation", 0.0) - checked_before))
+    if on_phase:
+        on_phase("finish")
+    finish_start, checked_before = time.perf_counter(), timings.seconds.get("validation", 0.0)
     groups = []
-    if len(res.placements) == params.max_count * nester.per_set > 1:
+    preserved = bool(seed) and res.placements == seed
+    pull_start = time.perf_counter()
+    if not preserved and len(res.placements) == params.max_count * nester.per_set > 1:
         # The limit left room to spare. A few seconds find nearly all of what there is to gain.
         groups = [nester.pull_together(params.max_count, way, 2.5) for way in nester.strips[:2]]
+    pull_elapsed = time.perf_counter() - pull_start
+    timings.add("solve", pull_elapsed)
     if on_log:
         on_log(tr("Checking exact outlines, spacing and margins…", "正在校验精确轮廓、间距和边界…"))
     placements, report = valid(res.placements)
-    moved = [m for group in (placements, *groups) if group and (m := _middle(job, params, group))]
+    # The qualified current arrangement wins ties; centering must not move it.
+    moved = [m for group in (() if preserved else (placements, *groups)) if group and (m := _middle(job, params, group))]
     for _, group in sorted(moved, key=lambda m: m[0]):
-        found = validator.check(job.footprints, group, job.bed.shape, params.spacing, params.margin, job.obstacles, **rules)
+        with timings.measure("validation"):
+            found = validator.check(job.footprints, group, job.bed.shape, params.spacing, params.margin, job.obstacles, **rules)
         if found.ok:
             placements, report = group, found
             break
     if job.kept and placements:
         report.min_gap = min(report.min_gap, _gap_to_kept(job, placements))
+    timings.add("finish", time.perf_counter() - finish_start - pull_elapsed - (timings.seconds.get("validation", 0.0) - checked_before))
     return JobResult(job, params, placements, report, res.solver_count, time.time() - t0,
-                     res.history, res.log, res.area_sets)
+                     res.history, res.log, res.area_sets, baseline, res.search, source if preserved else "search",
+                     res.elapsed + pull_elapsed, timings.record())
 
 
 def save(result: JobResult, out_path: str | None = None) -> str:

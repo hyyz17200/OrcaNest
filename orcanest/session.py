@@ -10,6 +10,7 @@ from .i18n import count_text, tr
 
 from math import gcd
 import os
+import logging
 import threading
 import time
 from contextvars import copy_context
@@ -18,12 +19,14 @@ import traceback
 from dataclasses import replace
 from typing import Callable
 
-from . import __version__, clearance, pipeline, supports
+from . import __version__, clearance, outcome, pipeline, supports, userlog, validator
 from ._compat import import_packingsolver, program, quiet_imports
 from .geometry import place
 from .nesting import Cancelled, NestParams
 from .project3mf import Scene
 from .supports import Pose
+from .display import Updates
+from .timing import Timings
 
 Post = Callable[[dict], None]
 
@@ -99,6 +102,8 @@ class Session:
         self.post = post
         self.project: Scene | None = None
         self.result: pipeline.JobResult | None = None
+        self._candidate = None   # a proposal only; never displayed/applied without revalidation
+        self._fallback = None
         self.projections = None
         self.memory = None
         self.request = None
@@ -110,26 +115,81 @@ class Session:
         self._inspecting = False
         self._next_inspection = None
         self.notes = []         # shown below the result
+        self.elapsed = 0.0      # active search time only, across continuations
+        self.last_improved = 0.0
+        self.best_count = 0
+        self.found_better = False  # presentation only: a genuine gain beyond the initial qualified seed
+        self.baseline = None
+        self.search = {}
+        self.attempted = False
+        self.read_seconds = 0.0
+        self.debug_runs = []
+        self._updates = None
+        self._timings = None
+        self._client_run = None
+        self._restoring = False
+        self._checkpoint = None
+        self._clock_state = None
+        self._working = False
+        self._state_lock = threading.RLock()
 
     # -------------------------------------------------------------- plumbing
     @property
     def busy(self) -> bool:
-        return self._thread is not None and self._thread.is_alive()
+        return self._working
 
-    def _spawn(self, fn, *args):
+    @property
+    def can_apply(self):
+        return bool(self.request and self.result and self.result.count and self.result.report.ok
+                    and self.result.job.project is self.project)
+
+    def bind_restored(self, run, recipe, params):
+        """Bind the new page's counter only to this window's restored request."""
+        if not self._restoring or self._client_run is not None:
+            return
+        if type(run) is not int or run < 0 or not self.can_apply or not self.matches(recipe, params):
+            raise ValueError(tr("Restored layout settings changed. Optimize again.", "恢复结果的设置已变化，请重新优化"))
+        self._client_run, self._restoring = run, False
+
+    def _spawn(self, fn, *args, fresh=True):
         if self.busy:
             self.post({"type": "error", "message": tr("OrcaNest is busy. Wait, or press Stop.", "OrcaNest 正在运算，请稍候或先停止")})
             return
-        self._cancel = threading.Event()    # the solver may still be busy with a search that was stopped
+        if fresh:
+            self._cancel = threading.Event()
+        self._working = True
 
         def run():
+            final = None
+            recover = False
             try:
-                fn(*args)
+                final = fn(*args)
             except Cancelled:
-                self.post({"type": "status", "state": "idle", "text": tr("Stopped", "已停止")})
+                recover = fn == self._run
+                final = {"type": "status", "state": "idle", "continuable": self.attempted, "text": tr("Stopped", "已停止")}
             except Exception as e:
                 traceback.print_exc()
-                self.post({"type": "error", "message": error_text(e)})
+                recover = fn == self._run
+                final = {"type": "error", "message": error_text(e)}
+            finally:
+                if fn == self._run and self._updates:
+                    self._updates.close()
+                if recover:
+                    self._recover_result()
+                    if self.can_apply:
+                        self._post_result(self.result)
+                    summary = self._timings.summary() if self._timings else ""
+                    if summary:
+                        self._emit({"type": "log", "line": summary})
+                    if self._timings:
+                        self.debug_runs.append(self._timings.debug())
+                        del self.debug_runs[:-20]
+                if final and final["type"] == "error":
+                    final["retain"] = self.can_apply
+                with self._state_lock:
+                    self._working = False
+                    if final is not None:
+                        self._emit(final)
 
         self._thread = threading.Thread(target=copy_context().run, args=(run,), name="OrcaNest worker", daemon=True)
         self._thread.start()
@@ -142,9 +202,31 @@ class Session:
         self._cancel.set()
         if self.waiting is not None:
             self.waiting = None
-            self.post({"type": "status", "state": "idle", "text": tr("Stopped", "已停止")})
+            self._emit({"type": "status", "state": "idle", "continuable": self.attempted, "text": tr("Stopped", "已停止")})
         with self._inspect_lock:
             self._next_inspection = None
+
+    def _emit(self, payload):
+        if self._client_run is not None:
+            payload = {**payload, "run": self._client_run}
+        self.post(payload)
+
+    def matches(self, recipe, params):
+        """Search duration and apply preference do not change a qualified layout."""
+        if (self.request is None or not isinstance(recipe, dict) or not recipe
+                or any(type(q) is not int or not 1 <= q <= _MOST for q in recipe.values())):
+            return False
+        def key(recipe, values):
+            p = vars(parse_params(values)).copy()
+            p.pop("time_limit")
+            return (recipe, p, values.get("keep") is True, values.get("hold") is True,
+                    values.get("avoid_supports", True) is not False,
+                    bool(values.get("avoid_prime_tower", self.project.avoid_prime_tower)),
+                    clearance.parse(values.get("clearances", {}), self.project.objects))
+        try:
+            return key(recipe, params) == key(*self.request)
+        except (ValueError, TypeError):
+            return False
 
     # -------------------------------------------------------------- actions
     def load(self, project: Scene, path: str, config: dict, temporary: dict, last: Session | None = None,
@@ -169,9 +251,18 @@ class Session:
     def discard(self):
         """The page dropped the shown result because an input changed."""
         if not self.busy:
+            self._restoring = False
+            if self.result and self.result.report.ok and self.result.count:
+                self._candidate = self.result
             self.result = self.request = None
+            self.baseline = None
+            self.search = {}
+            self.elapsed = self.last_improved = 0.0
+            self.best_count = 0
+            self.found_better = False
 
     def _load(self, path, config, temporary, last=None):
+        read_start = time.perf_counter()
         with quiet_imports():
             import_packingsolver()
         bed = self.project.bed()
@@ -187,6 +278,7 @@ class Session:
         objects = [dict(o, eligible=o["id"] in self.project.targets)
                    for o in pipeline.list_objects(self.project)]
         divisor = gcd(*(o["instances"] for o in objects if o["eligible"])) or 1
+        pose_changes = {entry["id"]: entry for entry in outcome.pose_changes(self.project, self.project.targets)}
         for o in objects:
             o["quantity"] = o["instances"] // divisor if o["eligible"] else o["instances"]
             oid = o["id"]
@@ -196,6 +288,7 @@ class Session:
             o["unsure"] = oid in self.memory.unsure
             o["changed_pose"] = oid in self.memory.changed_pose
             o["brim"] = clearance.brim_estimate(self.project.object_settings.get(oid, {}))
+            o["mixed_pose"] = pose_changes.get(oid)
         self.post({"type": "status", "state": "loading", "text": tr("Preparing plate preview…", "正在生成当前盘预览…")})
         self.post({"type": "loaded", "objects": objects, "max_clearance": clearance.MAX_CLEARANCE,
                    "svg": pipeline.original_preview(self.projections, self._cancel),
@@ -207,12 +300,17 @@ class Session:
         text = tr("Current plate", "当前盘")
         if last is not None:
             self.result, self.request, self.notes = last.result, last.request, last.notes
+            self._candidate = self.result
+            for key in ("elapsed", "last_improved", "best_count", "found_better", "baseline", "search", "attempted"):
+                setattr(self, key, getattr(last, key))
+            self._restoring = True
             self.post({"type": "restore", "recipe": self.request[0], "params": self.request[1]})
             self._post_template(self.result.job, self.result.params)
             self._post_result(self.result)
             amount = self._amount(self.result)
             text = tr(f"Restored the last result · {amount}", f"已恢复上次结果 · {amount}")
-        self.post({"type": "status", "state": "idle", "text": text})
+        self.read_seconds += time.perf_counter() - read_start
+        return {"type": "status", "state": "idle", "text": text}
 
     def inspect(self, revision: int, params: dict):
         """Coalesce edits on a separate reader. A preview never blocks Optimize."""
@@ -244,8 +342,13 @@ class Session:
                 data = {"error": str(exc)}
             self.post({"type": "inspection", "revision": revision, **data})
 
-    def start(self, recipe: dict, params: dict):
-        self.result = self.request = None
+    def start(self, recipe: dict, params: dict, run=None):
+        with self._state_lock:
+            if self.busy or self.waiting is not None:
+                raise RuntimeError(tr("OrcaNest is busy. Wait, or press Stop.", "OrcaNest 正在运算，请稍候或先停止"))
+            self._start(recipe, params, run)
+
+    def _start(self, recipe, params, run):
         if not isinstance(recipe, dict) or not recipe or not self.project.targets.issuperset(recipe):
             raise ValueError(tr("Select eligible objects on this plate.", "请勾选当前盘可排版的零件"))
         if any(type(q) is not int or not 1 <= q <= _MOST for q in recipe.values()):
@@ -271,6 +374,23 @@ class Session:
         poses += [Pose(oid, i) for oid in self.project.supported if keep or oid not in recipe
                   for i, item in enumerate(self.project.objects[oid].items) if item.printable]
         keys = {pose: self.project.outline_key(pose) for pose in poses} if avoid_supports else {}
+        continuing = self.matches(recipe, params)
+        self._fallback = self.result if self.result and self.result.report.ok and self.result.count else self._candidate
+        if not continuing:
+            self.result = None
+            self.elapsed = self.last_improved = 0.0
+            self.best_count = 0
+            self.found_better = False
+            self.baseline, self.search = None, {}
+        self.attempted = True
+        self._restoring = False
+        self._checkpoint = self._clock_state = None
+        self._client_run = run
+        self._cancel = threading.Event()
+        self._timings = Timings()
+        self._timings.add("read", self.read_seconds)
+        self.read_seconds = 0.0
+        self._timings.counts.update(support_requested=len(keys), support_cache_hits=sum(key in self.outlines for key in keys.values()))
         self.request = (recipe, deepcopy(params))
         self.memory.update(extras, avoid_supports)
         with self._inspect_lock:
@@ -278,12 +398,12 @@ class Session:
         avoid_tower = bool(params.get("avoid_prime_tower", self.project.avoid_prime_tower))
         work = recipe, replace(p, max_count=min(limit, p.max_count)), avoid_tower, extras, angles, keys, keep
         if self.outlines.keys() >= set(keys.values()):
-            self._spawn(self._run, *work)
+            self._spawn(self._run, *work, fresh=False)
         else:
             # Only the UI thread can export the project, and Orca stands still
             # meanwhile. Let the page say so before it asks for the copy.
             self.waiting = work
-            self.post({"type": "copy"})
+            self._emit({"type": "copy"})
 
     def copied(self, storage: str, export: Callable[[str], None]):
         """Go on with the search that waits for a project copy. Call on the UI thread."""
@@ -292,17 +412,17 @@ class Session:
             return  # stopped meanwhile
         folder = supports.workspace(storage)
         try:
-            export(os.path.join(folder.name, supports.COPY))
+            with self._timings.measure("copy"):
+                export(os.path.join(folder.name, supports.COPY))
         except BaseException:
             folder.cleanup()
             raise
-        self._spawn(self._run, *work, folder)
+        self._spawn(self._run, *work, folder, fresh=False)
 
     def _extract(self, keys: dict, folder: str):
         """Slice the missing poses, each distinct one once."""
         missing = {key: pose for pose, key in keys.items() if key not in self.outlines}
-        self.post({"type": "extract", "count": len(missing)})
-        started = time.time()
+        self._emit({"type": "extract", "count": len(missing)})
         models = {pose: place(self.projections.local(pose.oid, pose.item), pose.angle, 0, 0)
                   for pose in missing.values()}
         try:
@@ -312,9 +432,7 @@ class Session:
             raise RuntimeError(str(exc) + tr("\nClear Advanced > Keep clear of supports to go without.",
                                              "\n可以取消勾选「高级」里的「避让支撑」再排版。")) from exc
         self.outlines.update((key, found[pose]) for key, pose in missing.items())
-        self.post({"type": "log", "line": tr(
-            f"Support outlines · {len(missing)} poses · {copy.slices} slices · {time.time() - started:.1f} s",
-            f"支撑轮廓 · {len(missing)} 个朝向 · 切片 {copy.slices} 次 · 用时 {time.time() - started:.1f} 秒")})
+        self._timings.counts["support_slices"] = copy.slices
 
     def _clipped(self, angles, outlines, keep) -> list[str]:
         notes = []
@@ -331,11 +449,17 @@ class Session:
 
     def _run(self, recipe, params: NestParams, avoid_tower: bool, extras: dict[str, float], angles: dict, keys: dict,
              keep: bool, folder=None):
-        self.post({"type": "status", "state": "busy", "text": tr("Preparing layout…", "正在准备排版…")})
+        client_run = self._client_run
+        def emit(payload):
+            self.post({**payload, "run": client_run} if client_run is not None else payload)
+        updates = self._updates = Updates(emit)
+        timing, cancel = self._timings, self._cancel
+        prepare_start = time.perf_counter()
+        self._phase("prepare")
         if folder is not None:
-            with folder:
+            with timing.measure("support"), folder:
                 self._extract(keys, folder.name)
-            self.post({"type": "status", "state": "busy", "text": tr("Preparing layout…", "正在准备排版…")})
+            self._phase("prepare")
         outlines = {pose: self.outlines[key] for pose, key in keys.items()}
         while len(self.outlines) > 1000:
             self.outlines.pop(next(iter(self.outlines)))
@@ -345,45 +469,139 @@ class Session:
                                  f"边距按 {params.margin:g} mm 计算，否则裙边会超出热床"))
         job = pipeline.prepare(self.project, recipe, avoid_prime_tower=avoid_tower, projections=self.projections,
                                clearances=extras, angles=angles, outlines=outlines, keep=keep)
-        self._post_template(job, params)
+        if self.result and not outcome.same_geometry(job, self.result.job):
+            self.result = None
+            self.elapsed = self.last_improved = 0.0
+            self.best_count = 0
+            self.found_better = False
+            self.baseline, self.search = None, {}
+        timing.add("prepare", time.perf_counter() - prepare_start - timing.seconds.get("support", 0.0))
+        previous, elapsed = self.result, self.elapsed
+        proposal = self._fallback
+        incumbent = (proposal.placements if proposal and proposal.job.ids == job.ids
+                     and bool(proposal.job.kept) == bool(job.kept) else None)
+        solve_clock = [None]
+        initial_count = [self.best_count]
+
+        def ready(seed, baseline, clock):
+            self.baseline = baseline
+            initial_count[0] = max(self.best_count, len(seed))
+            self._post_template(job, params, seed)
+            solve_clock[0] = clock
+            self._clock_state = elapsed, clock
 
         def progress(placements):
             # A burst can contain the last improvement of a long search. Never
             # discard a new best based on how recently the previous one arrived.
-            self.post({"type": "progress", "poses": self._poses(placements)})
+            with updates.lock:
+                if updates.closed:
+                    return
+                now = elapsed + solve_clock[0]()
+                if len(placements) > max(initial_count[0], self.best_count):
+                    self.found_better = True
+                if len(placements) > self.best_count:
+                    self.best_count, self.last_improved = len(placements), now
+                self._checkpoint = job, params, list(placements), self.baseline
+                updates.queue({"type": "progress", "poses": self._poses(placements),
+                               "elapsed": now, "last_improved": self.last_improved, "improved": self.found_better})
 
-        def log(line):
-            self.post({"type": "log", "line": line})
+        def log(line, *, detail=False, warning=False):
+            logging.getLogger("orcanest.solver").debug("%s", line)
+            text = None if detail else line if warning else userlog.visible(line)
+            if text is not None:
+                updates.queue({"type": "log", "line": text})
+
+        self._emit({"type": "log", "line": tr(
+            f"{'Continuing' if elapsed else 'Search started'} · up to {params.time_limit:g} s",
+            f"{'继续搜索' if elapsed else '开始搜索'} · 本轮最多 {params.time_limit:g} 秒")})
 
         if (left := self.project.shrinkage[0]) != 100:
-            log(tr(f"Shrinkage {left:g}% · Outlines have the size that Orca prints", f"收缩率 {left:g}% · 轮廓已按 Orca 放大后的打印尺寸计算"))
+            log(tr(f"Shrinkage {left:g}% · Outlines have the size that Orca prints", f"收缩率 {left:g}% · 轮廓已按 Orca 放大后的打印尺寸计算"), detail=True)
         for oid, fp in zip(job.ids, job.footprints):
             if fp.outlines:
                 name, whole = self.project.objects[oid].name, max(g.area for g in fp.outlines.values())
                 log(tr(f"Support · {name} · Projection {fp.exact.area:.0f} mm², with support up to {whole:.0f} mm²",
-                       f"支撑 · {name} · 投影 {fp.exact.area:.0f} mm²，含支撑最大 {whole:.0f} mm²"))
+                       f"支撑 · {name} · 投影 {fp.exact.area:.0f} mm²，含支撑最大 {whole:.0f} mm²"), detail=True)
         if job.bed.shape != job.bed.plate:
             x0, y0, x1, y1 = job.bed.shape.bounds
-            log(tr(f"Nozzle reach · X {x0:g} to {x1:g}, Y {y0:g} to {y1:g} mm", f"喷嘴可达范围 · X {x0:g}–{x1:g}，Y {y0:g}–{y1:g} mm"))
+            log(tr(f"Nozzle reach · X {x0:g} to {x1:g}, Y {y0:g} to {y1:g} mm", f"喷嘴可达范围 · X {x0:g}–{x1:g}，Y {y0:g}–{y1:g} mm"), detail=True)
         for note in self.notes:
-            log(note)
+            log(note, warning=True)
         log(f"OrcaNest {__version__} · " + tr(f"Per set {' + '.join(map(str, job.quantities))} · Longest search {params.time_limit:g} s",
-                                               f"每套 {' + '.join(map(str, job.quantities))} · 最长用时 {params.time_limit:g} 秒"))
+                                               f"每套 {' + '.join(map(str, job.quantities))} · 最长用时 {params.time_limit:g} 秒"), detail=True)
         for oid, value in extras.items():
             if value:
                 label = self.project.objects[oid].name
                 fixed = "" if oid in recipe else tr(" (fixed)", "（固定）")
-                log(tr(f"Extra clearance · {label}{fixed} +{value:g} mm", f"单侧预留 · {label}{fixed} +{value:g} mm"))
-        res = pipeline.run(job, params, cancel=self._cancel, on_layout=progress, on_log=log)
+                log(tr(f"Extra clearance · {label}{fixed} +{value:g} mm", f"单侧预留 · {label}{fixed} +{value:g} mm"), detail=True)
+        res = pipeline.run(job, params, cancel=cancel, on_layout=progress, on_log=log,
+                           incumbent=incumbent, search=self.search,
+                           baseline=self.baseline, timings=timing, on_ready=ready, wait_for_solver=True,
+                           on_phase=self._phase)
+        self._clock_state = None
+        self.search = res.search
+        self.elapsed = elapsed + res.solve_elapsed
+        if previous:
+            best = previous.count
+            history = list(previous.history)
+            for seconds, count in res.history:
+                if count > best:
+                    history.append((elapsed + seconds, count))
+                    best = count
+            res.history = history
+        res.elapsed = self.elapsed
         self.result = res
+        if res.report.ok and res.count:
+            self._candidate = res
+        updates.close()
         self._post_result(res)
-        status = tr("Stopped", "已停止") if self._cancel.is_set() else tr("Done", "已完成")
+        status = tr("Stopped", "已停止") if cancel.is_set() else tr("Done", "已完成")
         quantity = self._amount(res)
         for note in filter(None, (self._nozzle_note(res), self._cap_note(res))):
-            log(note)
-        log(tr(f"{status} · Validated {quantity} · {res.elapsed:.1f} s", f"{status} · 校验后 {quantity} · 用时 {res.elapsed:.1f} 秒"))
-        self.post({"type": "status", "state": "idle",
-                   "text": f"{status} · {quantity}" if res.count else tr(f"{status} · No complete layout found", f"{status} · 未找到完整的可用布局")})
+            self._emit({"type": "log", "line": note})
+        if not res.count:
+            quantity = tr("No additions", "未找到新增布局") if job.kept else tr("No usable layout", "未找到可用布局")
+        self._emit({"type": "log", "line": f"{status} · {quantity} · " + timing.summary()})
+        res.timings = timing.debug()
+        self.debug_runs.append(res.timings)
+        del self.debug_runs[:-20]
+        return {"type": "status", "state": "idle", "continuable": True,
+                "text": f"{status} · {quantity}" if res.count else tr(f"{status} · No complete layout found", f"{status} · 未找到完整的可用布局")}
+
+    def _phase(self, phase):
+        text = {"prepare": tr("Preparing layout", "准备排版"),
+                "wait": tr("Waiting for previous solver calls", "等待上轮收尾"),
+                "finish": tr("Finishing layout", "排版收尾")}[phase]
+        self._emit({"type": "status", "state": "busy", "phase": phase, "text": text})
+
+    def _recover_result(self):
+        """An aborted continuation may expose only a wholly rechecked checkpoint."""
+        if self._clock_state:
+            base, clock = self._clock_state
+            self.elapsed = base + clock()
+            self._clock_state = None
+        candidates = []
+        if self.result:
+            candidates.append((self.result.job, self.result.params, self.result.placements, self.result.baseline))
+        if self._checkpoint:
+            candidates.append(self._checkpoint)
+        for job, params, poses, baseline in sorted(candidates, key=lambda entry: -len(entry[2])):
+            try:
+                if job.project is not self.project or not outcome.verified(job, params, poses):
+                    continue
+                report = validator.check(job.footprints, poses, job.bed.shape, params.spacing, params.margin,
+                                         job.obstacles, **outcome.rules(job))
+                history = list(self.result.history) if self.result else []
+                if not history or len(poses) > history[-1][1]:
+                    history.append((self.last_improved, len(poses)))
+                self.result = pipeline.JobResult(job, params, list(poses), report, 0, self.elapsed, history,
+                                                 baseline=baseline, search=self.search, source="recovered")
+                self._candidate = self.result
+                self.best_count = self.result.count
+                return
+            except Exception:
+                traceback.print_exc()
+        self.result = None
 
     # -------------------------------------------------------------- messages
     @staticmethod
@@ -392,11 +610,13 @@ class Session:
 
     @staticmethod
     def _amount(res) -> str:
-        quantity = count_text(res.count)
+        quantity = (tr(f"{res.count} layout objects", f"{res.count} 个排版对象")
+                    if res.baseline and res.baseline.objects else count_text(res.count))
         if sum(res.job.quantities) > 1:
             quantity = count_text(res.sets, sets=True) + tr(" · ", "，共 ") + quantity
         if kept := res.job.kept:
-            quantity = tr(f"{kept} kept + {quantity} added", f"保留 {kept} 件 + 新增 {quantity}")
+            units = tr(" layout objects", " 个排版对象") if res.baseline and res.baseline.kept_objects else tr(" parts", " 件")
+            quantity = tr(f"{kept}{units} kept + {quantity} added", f"保留 {kept}{units} + 新增 {quantity}")
         return quantity
 
     @staticmethod
@@ -416,15 +636,25 @@ class Session:
         return tr(f"Stopped {'after adding' if res.job.kept else 'at'} {reached}. Orca allows up to 1000 instances per object.",
                   f"已{'新增' if res.job.kept else '排到'} {reached}，达到 Orca 每个模型 1000 个实例的上限")
 
-    def _post_template(self, job, params: NestParams):
-        self.post({"type": "preview", "svg": pipeline.preview_template(job, params),
-                   "limit": params.time_limit, "ids": list(job.ids), "kept": job.kept,
-                   "turned": [bool(fp.outlines) for fp in job.footprints]})
+    def _post_template(self, job, params: NestParams, seed=None):
+        with (self._timings or Timings()).measure("preview"):
+            svg = pipeline.preview_template(job, params)
+        self._emit({"type": "preview", "svg": svg, "poses": self._poses(seed or []),
+                    "baseline": self.baseline.message() if self.baseline else None,
+                    "elapsed": self.elapsed, "last_improved": self.last_improved, "improved": self.found_better,
+                    "limit": params.time_limit, "ids": list(job.ids), "kept": job.kept,
+                    "turned": [bool(fp.outlines) for fp in job.footprints]})
 
     def _post_result(self, res):
         r = res.report
-        self.post({"type": "result", "count": res.count, "sets": res.sets, "solver_count": res.solver_count,
+        self._emit({"type": "result", "count": res.count, "sets": res.sets, "solver_count": res.solver_count,
                    "elapsed": round(res.elapsed, 1), "valid": r.ok,
+                   "baseline": res.baseline.message() if res.baseline else None,
+                   "comparison": outcome.comparison(res),
+                   "details": outcome.details(res), "warning": outcome.warning(res),
+                   "safety_warning": outcome.warning(res, include_reduction=False),
+                   "reduction": outcome.reduction(res), "stopped": self._cancel.is_set(),
+                   "last_improved": self.last_improved, "improved": self.found_better,
                    "cap": "\n".join(filter(None, [*self.notes, self._nozzle_note(res), self._cap_note(res)])),
                    "min_gap": None if r.min_gap == float("inf") else round(r.min_gap, 3),
                    "min_edge": None if r.min_edge == float("inf") else round(r.min_edge, 3),

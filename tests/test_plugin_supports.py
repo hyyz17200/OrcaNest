@@ -64,7 +64,8 @@ def apart(session, spacing, turned, scale=1.):
     return True
 
 
-def test_from_slice_to_layout_and_back(orca, tmp_path):
+def test_from_slice_to_layout_and_back(orca, tmp_path, caplog):
+    caplog.set_level("DEBUG", logger="orcanest.solver")
     cap, win, reg = opened(orca)
     session = cap.active.session
     session.join()
@@ -79,7 +80,8 @@ def test_from_slice_to_layout_and_back(orca, tmp_path):
     assert {p[2] for p in result["poses"]} <= {0, 90, 180, 270}
     assert apart(session, 1, {"square": 90})
     lines = [m["line"] for m in win.posted if m["type"] == "log"]
-    assert any(line.startswith("支撑 · square · 投影 100 mm²") for line in lines)
+    assert not any(line.startswith("支撑 · square · 投影 100 mm²") for line in lines)
+    assert "支撑 · square · 投影 100 mm²" in caplog.text
     win.kw["on_message"](dict(type="apply", **request()))
     wait_closed(cap)
     assert not reg["errors"] and len(reg["items"]) == 6
@@ -138,6 +140,63 @@ def test_hidden_settings_are_only_trusted_within_one_window(orca):
     close(cap, win)
 
 
+def test_support_cache_hits_are_debug_data_and_each_round_has_one_timing_line(orca):
+    cap, win, reg = opened(orca)
+    session = cap.active.session
+    session.join()
+    assert start(cap, win, **request())
+    first = session.debug_runs[-1]
+    assert first["counts"]["support_cache_hits"] == 0 and first["counts"]["support_slices"] == 1
+    assert "support" in first["seconds"]
+    assert not start(cap, win, **request())
+    second = session.debug_runs[-1]
+    assert second["counts"]["support_requested"] == second["counts"]["support_cache_hits"] == 4
+    assert "support" not in second["seconds"] and "support_slices" not in second["counts"]
+    lines = [line for m in win.posted if m["type"] == "log" for line in m["line"].splitlines()]
+    assert len([line for line in lines if "耗时 ·" in line]) == 1
+    assert not any("支撑轮廓 ·" in line and "用时" in line for line in lines)
+    close(cap, win)
+
+
+def test_hidden_support_continue_rechecks_and_keeps_the_qualified_best(orca):
+    reg = orca[1]
+    reg["painted"] = True
+    cap, win, reg = opened(orca)
+    session = cap.active.session
+    session.join()
+    assert start(cap, win, **request())
+    first, baseline, improved = session.elapsed, session.baseline, session.last_improved
+    assert session.result.count == 6
+    assert not start(cap, win, **request(time_limit=3))
+    assert session.result.count == 6 and session.result.source == "previous"
+    assert session.baseline is baseline and session.elapsed >= first and session.last_improved == improved
+    assert session.debug_runs[-1]["counts"]["support_cache_hits"] == 4
+    assert "support_slices" not in session.debug_runs[-1]["counts"]
+    close(cap, win)
+
+
+def test_fresh_hidden_support_geometry_starts_a_new_baseline(orca, monkeypatch):
+    reg = orca[1]
+    reg["painted"] = True
+    cap, win, reg = opened(orca)
+    session = cap.active.session
+    session.join()
+    assert start(cap, win, **request())
+    before = session.baseline
+    reg["slicer"].parts["square"] = (SQUARE, lambda angle: [[(0, 0), (55, 0)]])
+    from orcanest.nesting import Nester
+    monkeypatch.setattr(Nester, "_prefer_improvement", lambda self: None)
+    monkeypatch.setattr(Nester, "_search", lambda self: None)
+    close(cap, win)
+    win = open_window(cap, reg)
+    cap.active.session.join()
+    session = cap.active.session
+    assert start(cap, win, **request())
+    assert session.baseline is not before and session.baseline.count == before.count
+    assert session.result.report.ok
+    close(cap, win)
+
+
 def test_stop_before_and_during_the_slice(orca, tmp_path):
     cap, win, reg = opened(orca)
     session = cap.active.session
@@ -145,7 +204,7 @@ def test_stop_before_and_during_the_slice(orca, tmp_path):
     send = win.kw["on_message"]
     send(dict(type="start", **request()))
     send({"type": "cancel"})
-    assert win.posted[-1] == dict(type="status", state="idle", text="已停止")
+    assert win.posted[-1] == dict(type="status", state="idle", continuable=True, text="已停止")
     send({"type": "copy"})      # was on its way already
     assert not reg["exports"] and not session.busy
     reg["slicer"].hang = True
@@ -175,7 +234,7 @@ def test_failures_are_explained_and_leave_nothing_behind(orca, tmp_path):
     reg["fail"] = "export"
     send(dict(type="start", **request()))
     send({"type": "copy"})
-    assert win.posted[-1] == dict(type="error", message="disk full") and not list(tmp_path.iterdir())
+    assert win.posted[-1] == dict(type="error", message="disk full", retain=False) and not list(tmp_path.iterdir())
     del reg["fail"]
     reg["slicer"].fails = lambda printed: any(round(p[1]) == 180 for p in printed)
     send(dict(type="start", **request()))
@@ -236,7 +295,8 @@ def test_mixed_plate_with_fixed_support(orca):
 
 
 @pytest.mark.parametrize("second, left", [(1, 94), (2, 100)])
-def test_prints_enlarged_to_make_up_for_shrinkage(orca, second, left):
+def test_prints_enlarged_to_make_up_for_shrinkage(orca, second, left, caplog):
+    caplog.set_level("DEBUG", logger="orcanest.solver")
     pkg, reg = orca
     # Filaments that disagree switch it off, even though the part that is sliced needs only one of them.
     reg["settings"] = {"filament_shrink": "94%,100%", "filament_colour": "#000;#fff"}
@@ -251,7 +311,8 @@ def test_prints_enlarged_to_make_up_for_shrinkage(orca, second, left):
     assert copy["filament_shrink"] == [f"{left}%"] * 2
     assert _wait(win, "result")["count"] == 8 and apart(session, 1, {"clip": 0}, 100 / left)
     assert session.result.job.obstacles[0].area == pytest.approx(100 * (100 / left) ** 2)
-    assert any("收缩率 94%" in m["line"] for m in win.posted if m["type"] == "log") is (left != 100)
+    assert not any("收缩率 94%" in m["line"] for m in win.posted if m["type"] == "log")
+    assert ("收缩率 94%" in caplog.text) is (left != 100)
     close(cap, win)
 
 

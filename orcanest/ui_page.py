@@ -10,7 +10,7 @@ _TEMPLATE = r"""<!doctype html>
 :root{--bg:var(--orca-bg,#2b2b2b);--fg:var(--orca-fg,#fafafa);--accent:var(--orca-accent,#009688);--accent-fg:var(--orca-accent-fg,#fff);
 --quiet:color-mix(in srgb,var(--fg) 62%,var(--bg));--line:color-mix(in srgb,var(--fg) 13%,var(--bg));
 --field:color-mix(in srgb,var(--fg) 7%,var(--bg));--hover:color-mix(in srgb,var(--fg) 14%,var(--bg));
---alert:#e5484d;--warn:#d98b1f;--live:var(--accent);--live:light-dark(var(--accent),#24b3a1)}
+--alert:#e5484d;--warn:#d98b1f;--warn:light-dark(#985900,#e6a443);--live:var(--accent);--live:light-dark(var(--accent),#24b3a1)}
 *{box-sizing:border-box}
 [hidden]{display:none!important}
 html,body{height:100%}
@@ -35,6 +35,7 @@ padding:0 9px;height:30px;min-width:0;margin:0;accent-color:var(--accent)}
 #side{display:flex;flex-direction:column;min-width:0;min-height:0}
 #side>*{flex:none}
 #side>#setup{flex:0 1 auto;min-height:0}
+#side>#feedback{flex:0 1 auto;min-height:64px;overflow:auto;scrollbar-width:thin;margin-bottom:12px}
 #setup{overflow:auto;scrollbar-width:thin;display:flex;flex-direction:column;gap:16px;margin:-4px -4px 0;padding:4px 4px 12px}
 #setup>*{flex:none}
 #setup>#rows{flex:0 1 auto;min-height:calc(25px + 36px*min(var(--rows,1),4.5));overflow:auto;scrollbar-width:thin}
@@ -94,8 +95,17 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 #line.wait i{width:30%;animation:wait 1.4s ease-in-out infinite alternate}
 @keyframes wait{to{transform:translateX(233%)}}
 @media(prefers-reduced-motion:reduce){#line.wait i{animation:none}}
-#count{font-size:22px;font-weight:600;line-height:1.25;margin-top:12px;font-variant-numeric:tabular-nums}
-#status{font-size:12px;color:var(--quiet);overflow-wrap:anywhere;white-space:pre-line;max-height:clamp(104px,20vh,240px);overflow:auto;margin:2px 0 12px}
+#headline{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:0 8px;margin-top:12px;font-variant-numeric:tabular-nums}
+#quantity{min-width:0;display:flex;flex-wrap:wrap;align-items:baseline;gap:0 5px;line-height:1.35}
+#count{font-size:18px;font-weight:600;max-width:100%;overflow-wrap:anywhere}
+#was{font-size:12px;font-weight:400;color:var(--quiet);overflow-wrap:anywhere}
+#was.fewer{color:var(--warn)}
+#roundTime{font-size:12px;font-weight:400;color:var(--quiet);white-space:nowrap;text-align:right}
+#comparison,#rotationHint{font-size:12px;color:var(--quiet);white-space:pre-line;overflow-wrap:anywhere}
+#comparison{margin-top:4px}
+#rotationHint{grid-column:1/-1}
+#status{font-size:12px;color:var(--quiet);white-space:pre-line;overflow-wrap:anywhere;margin-top:2px}
+#resultWarning,#poseWarning{font-size:12px;color:var(--warn);margin-top:4px;overflow-wrap:anywhere;white-space:pre-line}
 #status.err{color:var(--alert);color:light-dark(#c62f34,#ff8488)}
 #actions{display:grid;grid-template-columns:1fr 1fr;gap:8px}
 #app #actions button{height:34px}
@@ -108,7 +118,7 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 #grip::before{content:"";width:4px;height:44px;border-radius:2px;background:var(--line)}
 #grip:is(:hover,:active,:focus-visible)::before{background:var(--quiet)}
 #app #grip:focus-visible{outline:none}
-#flag{position:absolute;left:14px;top:14px;background:var(--alert);color:#fff;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:600}
+#flag{position:absolute;left:14px;top:14px;max-width:calc(100% - 28px);overflow-wrap:anywhere;background:var(--alert);color:#fff;border-radius:99px;padding:3px 11px;font-size:12px;font-weight:600}
 </style></head><body><div id="app">
 <div id="side"><div id="setup">
 <div id="rows"></div>
@@ -122,6 +132,7 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 <label for="rotation_step">[[Rotate|旋转]]</label><select id="rotation_step">
 <option value="0">[[Free|任意角度]]</option><option value="45">[[45° steps|每 45°]]</option><option value="90">[[90° steps|每 90°]]</option><option value="180">0° / 180°</option><option value="360">[[Off|不转]]</option></select>
 <label for="max_count" title="[[With room to spare, the parts are pulled together in the middle of the bed|盘上还有空位时，零件会收拢到床中间]]">[[Limit|上限]]</label><span class="unit"><input type="number" id="max_count" min="1" max="1000" step="1" placeholder="[[None|不限]]"><i id="unit"></i></span>
+<div id="rotationHint" hidden></div>
 </div>
 <details id="more"><summary id="summary">[[Advanced|高级]]</summary><div>
 <label for="time_limit">[[Longest search|最长用时]]</label><span class="unit"><input type="number" id="time_limit" value="120" min="1" max="3600" step="any"><i>[[s|秒]]</i></span>
@@ -134,8 +145,13 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 </div></details>
 </div>
 <div id="line"><i></i></div>
-<div id="count">&nbsp;</div>
+<div id="feedback">
+<div id="headline"><div id="quantity"><span id="count">&nbsp;</span><span id="was"></span></div><span id="roundTime" hidden></span></div>
+<div id="comparison" hidden></div>
+<div id="resultWarning" hidden></div>
+<div id="poseWarning" hidden></div>
 <div id="status" role="status">[[Reading the plate…|正在读取当前盘…]]</div>
+</div>
 <div id="actions">
 <button id="apply" hidden title="[[Changes the open project without saving it. Undo from the notification.|写入当前工程，不自动保存，可在通知里撤销]]">[[Apply|应用]]</button>
 <button id="applySlice" hidden title="[[Also slices the plate, so that Orca checks the toolpaths|写入后立即切片，由 Orca 检查路径冲突]]">[[Apply and slice|应用并切片]]</button>
@@ -152,13 +168,19 @@ const fields=['max_count','spacing','margin','time_limit','rotation_step'], swit
 const grey='#88939d', palette=['#39b7a1','#f3ad60','#91a7fa','#e87f9a','#a6c95e','#c798e9'];
 let rows=[],original=null,active=[],turned=[],busy=false,haveResult=false,stopping=false,tower=false;
 let earlier=[],kept=0;
-let timer,frame,pending,inspectTimer,sizeTimer,revision=0,maxClearance,note='',slice=true;
+let timer,pending,inspectTimer,sizeTimer,copyTimer,revision=0,maxClearance,note='',slice=true;
+let run=0,attempted=false,continuable=false,baseline=null,pendingLogs=[],bestCount=0,lastImproved=0,activeBase=0,reduced=false,foundBetter=false;
+const debugTimings={draws:0,drawSeconds:0};
 let column=0,side=300,bed=0,ratio=1,natural=0,longest=0;
-function showStatus(text,err=false){ $('status').textContent=text; $('status').className=err?'err':''; }
+function showStatus(text,err=false){ $('status').textContent=text;$('status').title=text;$('status').className=err?'err':''; }
+function fitCount(){const el=$('count'),room=$('quantity').clientWidth;el.style.fontSize='18px';if(room>0 && el.scrollWidth>room)el.style.fontSize=Math.max(13,18*room/el.scrollWidth)+'px';}
+function headline(text,was='',fewer=false){
+  $('count').textContent=text;$('was').textContent=was;$('was').className=fewer?'fewer':'';fitCount();
+}
+const ago=s=>s<60?s+'[[ s| 秒]]':Math.floor(s/60)+'[[ min| 分钟]]';
 function addLog(line){
   const log=$('log'), follow=log.scrollHeight-log.scrollTop-log.clientHeight<20;
   log.append(document.createTextNode(line+'\n'));
-  while(log.childNodes.length>300) log.firstChild.remove();
   if(follow) log.scrollTop=log.scrollHeight;
 }
 $('logs').ontoggle=()=>{ if($('logs').open){ $('log').scrollTop=$('log').scrollHeight; $('logs').scrollIntoView({block:'end'}); } };
@@ -166,15 +188,25 @@ function countUp(text,limit){
   clearInterval(timer);
   const start=performance.now();
   $('line').className=limit?'':'wait';
+  $('roundTime').hidden=!limit;
   const show=()=>{
+    flushDisplay();
     const s=(performance.now()-start)/1000;
-    if(limit) $('line').firstChild.style.width=Math.min(100,100*s/limit)+'%';
+    if(limit){ $('line').firstChild.style.width=Math.min(100,100*s/limit)+'%';$('roundTime').textContent=Math.floor(s)+'/'+limit+'[[ s| 秒]]'; }
     if(!stopping) showStatus(text(Math.floor(s)));
   };
   show();
-  timer=setInterval(show,limit?250:1000);
+  timer=setInterval(show,1000);
 }
-function endPreview(){ clearInterval(timer); cancelAnimationFrame(frame); pending=null; $('line').className=''; $('line').firstChild.style.width=''; }
+function flushDisplay(){
+  if(pending){
+    const m=pending; pending=null;
+    if(m.poses.length>bestCount){ bestCount=m.poses.length; lastImproved=m.last_improved??lastImproved;foundBetter=m.improved??true; }
+    draw(m.poses);
+  }
+  if(pendingLogs.length){ addLog(pendingLogs.join('\n')); pendingLogs=[]; }
+}
+function endPreview(){ clearInterval(timer);clearTimeout(copyTimer);pending=null;flushDisplay();$('roundTime').hidden=true;$('line').className='';$('line').firstChild.style.width=''; }
 const pad=16, gap=20;
 function fit(){
   const app=$('app').getBoundingClientRect(), room=app.width-2*pad-gap;
@@ -185,6 +217,7 @@ function fit(){
   $('app').style.setProperty('--side',side+'px');
   $('app').style.setProperty('--stage',bed+'px');
   $('grip').ariaValueNow=side;
+  fitCount();
 }
 function measure(){
   const scrollbar=$('rows').offsetWidth-$('rows').clientWidth;
@@ -261,7 +294,7 @@ function request(type){
   const params={keep:$('keep').checked,avoid_prime_tower:$('avoid_prime_tower').checked,avoid_supports:$('avoid_supports').checked,hold:$('hold').checked,
                 clearances:extraValues(rows.filter(r=>r.printable))};
   for(const k of fields) params[k]=$(k).value;
-  return {type,params,recipe:Object.fromEntries(selected().map(r=>[r.id,Number(r.qty.value)]))};
+  return {type,run,params,recipe:Object.fromEntries(selected().map(r=>[r.id,Number(r.qty.value)]))};
 }
 function refresh(){
   const chosen=selected(), ask=unsure();
@@ -280,12 +313,16 @@ function refresh(){
   $('clear').disabled=busy || !rows.some(r=>r.printable && (Number(r.extra.value) || !r.extra.validity.valid));
   $('estimate').disabled=busy || !rows.some(r=>r.brim && r.extra.validity.valid && Number(r.extra.value)<r.brim);
   $('start').hidden=busy; $('start').disabled=!valid || !!ask.length;
-  $('start').textContent=haveResult?'[[Optimize again|重新优化]]':'[[Optimize|开始优化]]';
+  $('start').textContent=continuable?'[[Continue|继续优化]]':attempted?'[[Optimize again|重新优化]]':'[[Optimize|开始优化]]';
   $('start').classList.toggle('primary',!haveResult);
   $('stop').hidden=!busy; $('stop').disabled=stopping;
   $('apply').hidden=$('applySlice').hidden=busy || !haveResult;
   $('apply').disabled=$('applySlice').disabled=!valid;
-  $('apply').classList.toggle('primary',!slice); $('applySlice').classList.toggle('primary',slice);
+  $('apply').classList.toggle('primary',!reduced && !slice); $('applySlice').classList.toggle('primary',!reduced && slice);
+  const poses=$('keep').checked?[]:chosen.filter(r=>r.eligible && r.mixed_pose).map(r=>r.mixed_pose);
+  $('poseWarning').hidden=!poses.length;
+  $('poseWarning').textContent='[[Placement face will follow the first copy: |摆放面将按首个副本统一：]]'+poses.map(p=>p.name).join('[[, |、]]')+'[[. Check orientation.|，请核对朝向]]';
+  $('poseWarning').title=poses.map(p=>p.name+' · [[affected copies: |受影响副本：]]'+p.instances.join(', ')).join('\n');
   for(const k of [...fields,...switches,'extras','keep']) $(k).disabled=busy;
   $('avoid_prime_tower').disabled=busy || !tower;
   const changed=[];
@@ -297,6 +334,10 @@ function refresh(){
   }
   $('summary').textContent='[[Advanced|高级]]'+(changed.length && !$('more').open?' · '+changed.join(' · '):'');
   $('unit').textContent=!$('max_count').value?'':each()===1?'[[pcs|件]]':'[[sets|套]]';
+  const support=chosen.some(r=>r.support), step=Number($('rotation_step').value);
+  $('rotationHint').hidden=!support;
+  $('rotationHint').textContent=$('hold').checked || step===360?'[[Parts with support keep their current angle.|带支撑的零件保持当前方向]]':
+    step===180?'[[Parts with support turn by 0° or 180°.|带支撑的零件仅转 0° 或 180°]]':'[[Parts with support turn in 90° steps.|带支撑的零件仅按 90° 的倍数旋转]]';
   for(const r of rows){
     r.line.classList.toggle('off',!r.check.checked);
     r.line.children[1].title=r.check.checked?'':'[[Stays where it is|留在原位]]';
@@ -327,8 +368,10 @@ function inspectPlate(){
   inspectTimer=setTimeout(()=>send({type:'inspect',revision,params:request('inspect').params}),120);
 }
 function resetResult(){
-  if(haveResult) send({type:'discard'});
-  endPreview(); haveResult=stopping=false; note='';
+  if(haveResult || continuable) send({type:'discard',run});
+  endPreview();run++;haveResult=stopping=continuable=reduced=foundBetter=false;note='';baseline=null;bestCount=0;
+  $('comparison').hidden=true;$('count').title=$('was').title='';
+  $('resultWarning').hidden=true;
   if(original){
     if(original.parentNode!==$('preview')) $('preview').replaceChildren(original);
     for(const g of original.querySelectorAll('[data-row]')){
@@ -339,13 +382,15 @@ function resetResult(){
     const t=original.querySelector('#tower');
     if(t) t.style.display=$('avoid_prime_tower').checked?'':'none';
     totals();
-    $('count').textContent=partsText(rows.reduce((n,r)=>n+r.instances,0));
+    const count=rows.reduce((n,r)=>n+r.instances,0);
+    headline($('keep').checked || rows.some(r=>r.parts>1)?count+'[[ layout objects| 个排版对象]]':partsText(count));
     showStatus(!selected().length?($('keep').checked?'[[Tick the parts to add|请勾选要添加的零件]]':'[[Tick at least one part|请至少勾选一个零件]]'):'[[Current plate|当前盘]]');
     inspectPlate();
   }
   refresh();
 }
 function draw(poses){
+  const started=performance.now();
   const group=$('copies');
   while(group.childElementCount>poses.length) group.lastElementChild.remove();
   poses.forEach(([x,y,angle,index],i)=>{
@@ -360,9 +405,38 @@ function draw(poses){
     item.setAttribute('transform','translate('+x+' '+(-y)+') rotate('+(-angle)+')');
   });
   const sets=poses.length/each(), added=poses.length;
-  $('count').textContent=(each()===1?'':sets+(sets===1?'[[ set · | 套 · ]]':'[[ sets · | 套 · ]]'))+
-    (kept?'[[|保留 ]]'+kept+'[[ kept + | + 新增 ]]'+added+'[[ added = | = ]]':'')+partsText(kept+added);
+  reduced=added>0 && !kept && active.some((r,i)=>poses.filter(p=>p[3]===i).length<(baseline?.counts?.[i]??r.instances));
+  const main=each()>1?sets+(sets===1?'[[ set| 套]]':'[[ sets| 套]]'):(baseline?.objects?added+'[[ layout objects| 个排版对象]]':partsText(added));
+  headline(added?(kept?'[[Added |新增 ]]':'')+main:'—');
+  if(baseline){
+    const units=baseline.objects?(n=>n+'[[ layout objects| 个排版对象]]'):partsText;
+    const amount=(n,complete=Math.floor(n/each()))=>(each()>1?complete+'[[ complete sets · | 完整套 · ]]':'')+units(n);
+    const retained=n=>baseline.kept_objects?n+'[[ layout objects| 个排版对象]]':partsText(n);
+    const delta=kept?added:added-baseline.count, sign=delta>=0?'+':'';
+    const percent=baseline.valid && baseline.count>0?' ('+sign+(100*delta/baseline.count).toFixed(1)+'%'+
+      (kept && baseline.kept_objects?'[[ by layout-object count|，按排版对象数]]':'')+')':'';
+    const was=kept?'[[(|（保留 ]]'+kept+(baseline.kept_objects?'[[ objects kept)| 个排版对象）]]':'[[ kept)| 件）]]'):
+      '[[(was |（原 ]]'+(each()>1?baseline.sets:baseline.count)+(each()>1?'[[| 套]]':baseline.objects?'[[ objects| 个排版对象]]':'[[| 件]]')+'[[)|）]]';
+    headline(added?(kept?'[[Added |新增 ]]':'')+main:busy?'—':kept?'[[No additions|未找到新增]]':'[[No usable layout|未找到可用布局]]',was,reduced);
+    let text='[[Original baseline: |优化前基线：]]'+(kept?'[[kept |保留 ]]'+retained(kept):amount(baseline.count,baseline.sets));
+    if(!baseline.valid) text+='[[ (does not meet current constraints)|（不符合当前约束）]]';
+    if(added) text+='\n'+(kept?'[[Qualified additions: |合格新增：]]':'[[Qualified result: |合格结果：]]')+amount(added)+
+      ' · [[Net change |净增加 ]]'+sign+units(delta)+percent;
+    if(added && each()>1 && !kept) text+=' · '+(sets-baseline.sets>=0?'+':'')+(sets-baseline.sets)+'[[ sets| 套]]';
+    if(!baseline.valid) text+='\n[[Counts only; the original plate is not a qualified comparison.|仅对照数量，原盘不作为合格提升基准]]';
+    if(!baseline.fixed_valid) text+='\n'+(kept?'[[The retained layout does not meet current constraints. Only additions were checked.|保留盘面不符合当前约束；合格仅指新增部分]]':
+      '[[The retained layout does not meet current constraints. Qualification covers the movable parts only.|保留盘面不符合当前约束；合格仅指本次排版部分]]');
+    if(!kept && baseline.retained) text+='\n[[Also kept: |另保留：]]'+retained(baseline.retained);
+    $('comparison').textContent=text;$('comparison').hidden=true;$('count').title=$('was').title=text;
+    const warnings=[];
+    if(!baseline.fixed_valid) warnings.push('[[Check fixed objects; qualification covers selected parts only|固定对象需核对，合格仅指本次排版部分]]');
+    if(!baseline.valid) warnings.push('[[Original layout fails current constraints|原布局不符合当前约束]]');
+    if(reduced && delta>=0) warnings.push('[[Some objects will have fewer copies|部分对象将减件]]');
+    $('resultWarning').textContent=warnings.join(' · ');$('resultWarning').hidden=!warnings.length;
+  }
   totals(sets);
+  debugTimings.draws++;debugTimings.drawSeconds+=(performance.now()-started)/1000;
+  fitCount();
 }
 $('ones').onclick=()=>{for(const r of selected())r.qty.value=1;resetResult()};
 $('clear').onclick=()=>{
@@ -393,16 +467,22 @@ $('keep').onchange=()=>{
 };
 for(const k of [...fields,...switches,'avoid_prime_tower']) $(k).oninput=()=>{
   if(k!=='avoid_prime_tower') send({type:'preferences',params:{[k]:switches.includes(k)?$(k).checked:$(k).value}});
-  resetResult();
+  if(k==='time_limit') refresh(); else resetResult();
 };
 $('start').onclick=()=>{
-  $('log').replaceChildren();
-  busy=true;resetResult();$('line').className='wait';showStatus('[[Preparing…|正在准备…]]');send(request('start'));
+  if(!continuable) $('log').replaceChildren();
+  endPreview();run++;attempted=true;busy=true;stopping=false;refresh();
+  countUp(s=>'[[Preparing|正在准备]] · '+s+'[[ s| 秒]]');send(request('start'));
 };
-$('stop').onclick=()=>{ stopping=true;refresh();send({type:'cancel'});showStatus('[[Stopping…|正在停止…]]'); };
+$('stop').onclick=()=>{ stopping=true;endPreview();refresh();send({type:'cancel',run});showStatus('[[Stopping…|正在停止…]]'); };
 // The button under the pointer changes with the search. The second half of a double click must not press the new one.
 $('actions').addEventListener('click',e=>{ if(e.detail>1) e.stopPropagation(); },true);
 function apply(slice){ $('apply').disabled=$('applySlice').disabled=true;send({...request('apply'),slice}); }
+window.addEventListener('keydown',e=>{
+  if(e.key==='Enter' && reduced && haveResult && !busy && ![$('start'),$('stop')].includes(e.target)){
+    e.preventDefault();e.stopImmediatePropagation();
+  }
+},true);
 $('apply').onclick=()=>apply(false);
 $('applySlice').onclick=()=>apply(true);
 function setParams(p){
@@ -413,17 +493,15 @@ function setParams(p){
 }
 function onMsg(m){
   if(typeof m==='string') m=JSON.parse(m);
+  if(m.run!==undefined && m.run!==run) return;
   switch(m.type){
   case 'init': setParams(m.params); column=m.column; break;
   case 'loaded': {
     maxClearance=m.max_clearance;
     $('rows').replaceChildren(); head();
     rows=m.objects.map(row); $('rows').style.setProperty('--rows',rows.length);
-    const supported=rows.some(r=>r.support), only=rows.filter(r=>r.eligible).every(r=>r.support);
+    const supported=rows.some(r=>r.support);
     for(const el of document.querySelectorAll('.support')) el.hidden=!supported;
-    // With nothing but supported parts, other angles are never used.
-    for(const option of $('rotation_step').options) option.hidden=only && ['0','45'].includes(option.value);
-    if(only && ['0','45'].includes($('rotation_step').value)) $('rotation_step').value='90';
     tower=m.bed.prime_tower; $('avoid_prime_tower').checked=tower && m.avoid_prime_tower;
     for(const el of document.querySelectorAll('.tower')) el.hidden=!tower;
     $('extras').checked=rows.some(r=>r.printable && r.clearance>0);
@@ -448,45 +526,61 @@ function onMsg(m){
       if(r.id in m.params.clearances) r.extra.value=m.params.clearances[r.id];
     }
     $('extras').checked=rows.some(r=>r.printable && Number(r.extra.value)>0);
-    resetResult(); break;
+    resetResult();send(request('restored'));break;
   case 'status': busy=m.state==='busy';endPreview();
-    showStatus(haveResult && !busy?note:m.text);
+    if(!busy){stopping=false;continuable=m.continuable??continuable;}
+    if(busy && m.phase) countUp(s=>m.text+' · '+s+'[[ s| 秒]]');
+    else showStatus(note && !busy && m.text!=='[[Stopped|已停止]]'?note:m.text);
     if(!busy && original?.isConnected) inspectPlate();
     break;
   case 'copy': {
     // Orca stands still while it exports. Paint the notice first.
     const text='[[Copying the project. Orca pauses for a few seconds…|正在复制工程，Orca 会停顿几秒…]]';
-    showStatus(text); addLog(text);
-    setTimeout(()=>send({type:'copy'}),100);
+    countUp(s=>text+' · '+s+'[[ s| 秒]]');
+    const expected=run;
+    copyTimer=setTimeout(()=>{if(busy && !stopping && run===expected) send({type:'copy',run});},100);
     break;
   }
   case 'extract':
     countUp(s=>'[[Slicing in the background to get the supports|正在后台切片，提取支撑轮廓]] · '+s+'[[ s| 秒]]');
-    addLog('[[Slicing in the background · Poses |正在后台切片 · 朝向 ]]'+m.count);
+    addLog('[[Preparing supports…|正在准备支撑轮廓…]]');
     break;
   case 'preview': {
     clearTimeout(inspectTimer);
     active=m.ids.map(id=>rows.find(r=>r.id===id)); turned=m.turned; kept=m.kept;
-    $('preview').innerHTML=m.svg; $('count').textContent='–';
+    baseline=m.baseline??null;activeBase=m.elapsed??0;lastImproved=m.last_improved??0;bestCount=m.poses?.length??0;foundBetter=m.improved??foundBetter;
+    $('preview').innerHTML=m.svg;draw(m.poses??[]);
     flag($('fixed-conflicts')?'[[Parts that stay put are too close|原位零件距离不足]]':'');
-    countUp(s=>'[[Optimizing|优化中]] · '+s+' / '+m.limit+'[[ s| 秒]]',m.limit);
+    countUp(s=>!bestCount?'[[Finding a layout…|寻找中…]]':!foundBetter?'[[Nothing better yet|暂未找到更好方案]]':
+      '[[Last find |上次提升 ]]'+ago(Math.max(0,Math.floor(activeBase+s-lastImproved)))+'[[ ago|前]]',m.limit);
     break;
   }
-  case 'log': addLog(m.line);return;
+  case 'log': if(busy) pendingLogs.push(m.line);else addLog(m.line);return;
   case 'progress':
-    if(!busy || haveResult) return;
-    if(!pending) frame=requestAnimationFrame(()=>{draw(pending);pending=null});
-    pending=m.poses;
+    if(!busy || stopping) return;
+    pending=m;
     return;
   case 'result':
-    endPreview(); haveResult=m.valid && m.count>0;draw(m.poses);
-    note=haveResult?[m.min_gap===null?'':'[[Gaps ≥ |最小间距 ]]'+m.min_gap.toFixed(2)+' mm','[[margin ≥ |最小边距 ]]'+m.min_edge?.toFixed(2)+' mm',m.elapsed+'[[ s| 秒]]'].filter(Boolean).join(' · ')+(m.cap?'\n'+m.cap:''):kept?'[[No room found for more|没有找到能再放一套的空位]]':'[[No valid layout found|没有找到可用布局]]';
+    endPreview();attempted=continuable=true;haveResult=m.valid && m.count>0;baseline=m.baseline??baseline;draw(m.poses);
+    if(!m.count)headline(kept?'[[No additions|未找到新增]]':'[[No usable layout|未找到可用布局]]',$('was').textContent);
+    if(m.details)$('count').title=m.details;
+    $('was').title=$('count').title;
+    if(m.reduction)reduced=m.reduction.any;
+    if(m.warning!==undefined){$('resultWarning').textContent=m.safety_warning??m.warning;$('resultWarning').hidden=!$('resultWarning').textContent;}
+    if(m.cap){$('resultWarning').textContent+=($('resultWarning').textContent?'\n':'')+m.cap;$('resultWarning').hidden=false;}
+    $('resultWarning').title=[$('count').title,m.cap].filter(Boolean).join('\n');
+    note=(haveResult?(m.stopped?'[[Stopped|已停止]]':'[[Done|已完成]]'):
+      kept?'[[No additions found|未找到新增布局]]':'[[No usable layout found|未找到可用布局]]')+
+      (haveResult?' · '+[m.min_gap==null?'':'[[gap ≥ |间距 ≥ ]]'+m.min_gap+' mm',m.min_edge==null?'':'[[edge ≥ |边距 ≥ ]]'+m.min_edge+' mm'].filter(Boolean).join(' · '):'');
     showStatus(note);
+    $('status').title=[note,m.min_gap==null?'':'[[Gaps ≥ |最小间距 ]]'+m.min_gap+' mm',m.min_edge==null?'':'[[Margin ≥ |最小边距 ]]'+m.min_edge+' mm',m.cap].filter(Boolean).join('\n');
     break;
   case 'error':
-    addLog(m.message);endPreview();busy=haveResult=false;refresh();
+    endPreview();addLog(m.message);busy=stopping=false;
+    if(m.retain===false){haveResult=continuable=reduced=false;}
+    refresh();
     if(original?.isConnected) inspectPlate();
-    showStatus(m.message,true);
+    showStatus(m.message+(haveResult?'[[ · qualified best kept| · 已保留合格最佳]]':''),true);
     return;
   }
   refresh();

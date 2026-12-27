@@ -56,6 +56,9 @@ def main(argv=None) -> int:
     if a.verbose:
         print("\n".join(res.log))
     r = res.report
+    from .outcome import comparison
+    if comparison(res):
+        print(comparison(res))
     print(f"result: {res.count} copies (solver {res.solver_count}) in {res.elapsed:.1f}s; "
           f"min gap {r.min_gap:.3f} mm, min edge {r.min_edge:.3f} mm, valid={r.ok}")
     if a.svg:

@@ -5,6 +5,7 @@ from .i18n import chinese, count_text, host_language, is_chinese, tr
 
 import json
 import threading
+import time
 import traceback
 
 import orca
@@ -126,6 +127,7 @@ class Window:
         self.win = None
 
     def open(self):
+        started = time.perf_counter()
         from .orca_bridge import command, current_plate, inventory
         from .session import preferences
         state = command(orca.host, "app_state")
@@ -148,6 +150,24 @@ class Window:
             html=page_html(self.lang_zh), title=f"OrcaNest · {name} · {self.plate.label}",
             width=self.size[0], height=self.size[1],
             style=orca.host.ui.WINDOW_MODAL, on_message=self.on_message, on_close=self.on_close)
+        self.session.read_seconds += time.perf_counter() - started
+
+    def _check_current(self):
+        from .orca_bridge import LiveProject, _changed, signature
+        started = time.perf_counter()
+        old = self.session.project
+        # WebView callbacks may read native model APIs but may not call host
+        # tools. Keep plate/inventory tool checks in the authorized apply worker.
+        if signature(orca.host) != old.stamp:
+            self.session.discard()
+            raise ValueError(_changed())
+        current = LiveProject(orca.host, self.rows, self.plate)
+        if not old.same_as(current, allow_unshared=True):
+            self.session.discard()
+            raise ValueError(_changed())
+        # Keep this modal window's project identity and private support keys.
+        # Cross-window reuse of hidden inputs remains forbidden by same_as().
+        self.session.read_seconds += time.perf_counter() - started
 
     def _size(self, state) -> tuple[int, int]:
         """The size the user gave the window last, or one that shows the whole bed beside the controls."""
@@ -170,6 +190,7 @@ class Window:
 
     def on_message(self, msg):
         chinese.set(self.lang_zh)
+        kind = None
         try:
             from .session import preferences
             if isinstance(msg, str):
@@ -177,10 +198,17 @@ class Window:
             kind = msg.get("type")
             if self.closed.is_set() or self.plan is not None:
                 return
+            if kind in ("copy", "cancel", "discard", "apply") and msg.get("run") != self.session._client_run:
+                return
+            if (kind == "start" and msg.get("run") is not None and self.session._client_run is not None
+                    and msg["run"] <= self.session._client_run):
+                return
             if kind == "ready" and self.session.project is None:
+                started = time.perf_counter()
                 self.frame = self.size[0] - msg["width"], self.size[1] - msg["height"]
                 from .orca_bridge import LiveProject
                 project = LiveProject(orca.host, self.rows, self.plate)
+                self.session.read_seconds += time.perf_counter() - started
                 self.post({"type": "init", "params": self.params.copy(), "column": self.view.get("column", 0)})
                 self.session.load(project, self.path, self.config, self.capability.temporary_clearances,
                                   self.last, self.capability.outlines)
@@ -197,25 +225,34 @@ class Window:
                 self.view["column"] = msg["width"]
             elif kind == "inspect" and self.session.memory:
                 self.session.inspect(msg["revision"], msg["params"])
+            elif kind == "restored":
+                self.session.bind_restored(msg.get("run"), msg["recipe"], msg["params"])
             elif kind == "start" and not self.session.busy:
+                self._check_current()
                 self.params.update(preferences(msg["params"]))
-                self.session.start(msg["recipe"], msg["params"])
+                self.session.start(msg["recipe"], msg["params"], msg.get("run"))
             elif kind == "copy":
-                self.session.copied(self.storage, orca.host.plater().export_3mf_copy)
+                if msg.get("run") == self.session._client_run:
+                    self.session.copied(self.storage, orca.host.plater().export_3mf_copy)
             elif kind == "discard":
                 self.session.discard()
             elif kind == "cancel":
-                self.session.cancel()
+                if msg.get("run") == self.session._client_run:
+                    self.session.cancel()
             elif kind == "apply" and not self.session.busy:
-                if self.session.request != (msg["recipe"], msg["params"]):
+                if not self.session.matches(msg["recipe"], msg["params"]):
                     raise ValueError(tr("Layout settings changed. Optimize again.", "排版设置已变化，请重新优化"))
                 self.slice = msg.get("slice") is True
-                self.plan = self.session.project.plan(orca.host, self.session.result)
+                try:
+                    self.plan = self.session.project.plan(orca.host, self.session.result)
+                except Exception:
+                    self.session.discard()
+                    raise
                 self.params["slice"] = self.slice
                 self.win.close()
         except Exception as exc:
             traceback.print_exc()
-            self.post({"type": "error", "message": str(exc)})
+            self.post({"type": "error", "message": str(exc), "retain": self.session.can_apply})
 
     def finish(self):
         while not self.closed.wait(0.25):
@@ -237,7 +274,11 @@ class Window:
     def apply(self) -> UndoLink:
         from .orca_bridge import apply, slice_plate, wait_for_main_window
         wait_for_main_window(orca.host)
+        started = time.perf_counter()
         change = apply(orca.host, self.rows, self.plan)
+        if self.session._timings:
+            self.session._timings.add("apply", time.perf_counter() - started)
+            self.session.debug_runs.append(self.session._timings.debug())
         link = UndoLink(self.capability, change)
         text = (tr(f"OrcaNest: added {count_text(change.count)}", f"OrcaNest：已新增 {count_text(change.count)}") if self.session.result.job.kept
                 else tr(f"OrcaNest: applied {count_text(change.count)}", f"OrcaNest：已排入 {count_text(change.count)}"))

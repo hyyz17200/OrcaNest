@@ -65,7 +65,7 @@ def test_only_adds_and_undoes_it_all(plugin_mod):
     req = request()
     result = search(cap, win, req)
     assert result["valid"] and result["count"] == 5 and _wait(win, "preview")["kept"] == 4
-    assert win.posted[-1]["text"] == "已完成 · 保留 4 件 + 新增 5 件"
+    assert win.posted[-1]["text"] == "已完成 · 保留 4 个排版对象 + 新增 5 件"
     kept = [affinity.translate(affinity.rotate(SQUARE, angle, origin=(0, 0)), *xy)
             for angle, xy in ((0, (100, 100)), (30, (120, 100)), (0, (128, 128)))] + [box(150, 128, 167, 134)]
     assert [o.symmetric_difference(k).area for o, k in zip(session.result.job.obstacles, kept)] == pytest.approx([0] * 4, abs=1e-6)
@@ -96,7 +96,7 @@ def test_limit_and_sets_count_added_parts_only(plugin_mod):
     req = request({"42": 1, "7": 2}, max_count=3)
     result = search(cap, win, req)
     assert (result["sets"], result["count"], _wait(win, "preview")["kept"]) == (3, 9, 5)
-    assert win.posted[-1]["text"] == "已完成 · 保留 5 件 + 新增 3 套，共 9 件"
+    assert win.posted[-1]["text"] == "已完成 · 保留 5 个排版对象 + 新增 3 套，共 9 件"
     win.kw["on_message"](dict(type="apply", **req))
     wait_closed(cap)
     assert not reg["errors"] and (len(reg["items"]), len(clips)) == (4 + 3, 1 + 6)
@@ -266,7 +266,10 @@ def test_switch_belongs_to_the_window_and_its_result(plugin_mod):
     assert "keep" not in json.loads(reg["config"])["params"]
     win, kinds = reopened(cap, reg)
     assert "keep" not in _wait(win, "init")["params"] and _wait(win, "restore")["params"]["keep"] is True
-    assert _wait(win, "preview") == before and win.posted[-1]["text"] == "已恢复上次结果 · 保留 1 件 + 新增 5 件"
+    restored = _wait(win, "preview")
+    assert all(restored[k] == v for k, v in before.items() if k not in ("elapsed", "last_improved", "poses", "improved"))
+    assert restored["improved"] is cap.active.session.found_better
+    assert restored["elapsed"] > 0 and win.posted[-1]["text"] == "已恢复上次结果 · 保留 1 个排版对象 + 新增 5 件"
     win.kw["on_message"](dict(type="apply", **request()))
     wait_closed(cap)
     assert not reg["errors"] and len(reg["items"]) == 6

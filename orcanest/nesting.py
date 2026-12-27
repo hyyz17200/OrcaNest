@@ -26,6 +26,7 @@ from .i18n import count_text, tr
 
 import threading
 import time
+from copy import deepcopy
 from contextvars import copy_context
 from dataclasses import dataclass, field
 from typing import Callable
@@ -54,6 +55,15 @@ _GROWTH = 10e6
 # Only so many of its runs may be left over when the next question starts.
 _PATIENCE = 1.0
 _MOST_LEFT = 2
+# Shared across requests, including stopped runs whose native call has not returned.
+_SOLVER_SLOTS = threading.BoundedSemaphore(_MOST_LEFT + 1)
+
+
+def native_available():
+    if not _SOLVER_SLOTS.acquire(blocking=False):
+        return False
+    _SOLVER_SLOTS.release()
+    return True
 
 
 class Cancelled(Exception):
@@ -81,6 +91,7 @@ class NestResult:
     log: list[str] = field(default_factory=list)
     area_sets: int = 0    # by area alone, ignoring max_count
     solver_count: int = 0       # parts in the solver's best layout, before the check
+    search: dict = field(default_factory=dict)
 
 
 ProgressFn = Callable[[int, float, str], None]
@@ -164,7 +175,8 @@ class Nester:
                  on_progress: ProgressFn | None = None,
                  cancel: threading.Event | None = None,
                  on_layout: LayoutFn | None = None, quantities: tuple[int, ...] = (1,),
-                 on_log: Callable[[str], None] | None = None, check: CheckFn | None = None, give_up: bool = False):
+                 on_log: Callable[[str], None] | None = None, check: CheckFn | None = None, give_up: bool = False,
+                 incumbent: list[Placement] | None = None, search: dict | None = None):
         """``part`` may list several choices of shapes for the same parts. ``check`` returns what is valid of a layout.
         ``give_up`` goes on when the solver ignores its time, as it does with many obstacles."""
         from ._compat import import_packingsolver
@@ -183,7 +195,11 @@ class Nester:
         self.ways = ways(choices, sets[1:2] or sets)    # for the question about the bed, the last success first
         self.strips = ways(choices, sets[:2])
         self.fillings = ways(choices, sets)
-        self.asked = {}         # the turns and seconds of earlier questions
+        self.asked = deepcopy((search or {}).get("asked", {}))
+        self.round = (search or {}).get("round", 0)
+        for sequence in (self.ways, self.strips, self.fillings):
+            offset = self.round % len(sequence)
+            sequence[:] = sequence[offset:] + sequence[:offset]
         # Parts that lie askew in the project pack badly in steps of 90 degrees.
         # The solver gets them upright, if they may be turned by any angle.
         self.upright = [0.0 if own or len(sets) == 1 else geo.upright(g) for g, own in zip(choices[0].parts, choices[0].angles)]
@@ -196,7 +212,10 @@ class Nester:
         self.give_up = give_up
         self.left: list[threading.Event] = []   # one per run that was given up, set at its end
         self.best: list[Placement] = []         # of the solver, which steers the search
-        self.checked: list[Placement] = []      # what counts for everyone else
+        self.checked: list[Placement] = list(incumbent or [])
+        self.seed_count = len(self.checked)    # does not steer the independent search's self.best
+        self._probing = False
+        self._reserved = False
         self.history: list[tuple[float, int]] = []
         self.log: list[str] = []
         self.t0 = time.time()
@@ -301,6 +320,28 @@ class Nester:
     def _crowded(self) -> bool:
         return sum(not ended.is_set() for ended in self.left) > _MOST_LEFT
 
+    @property
+    def needs_search(self):
+        return len(self.checked) // self.per_set < self.upper
+
+    def reserve(self, on_wait=None):
+        """Wait outside a new UI search budget, retaining one slot for its first call."""
+        if not _SOLVER_SLOTS.acquire(blocking=False):
+            if on_wait:
+                on_wait()
+            while not _SOLVER_SLOTS.acquire(timeout=.05):
+                if self.cancel.is_set():
+                    raise Cancelled()
+        self._reserved = True
+        if self.cancel.is_set():
+            self.release_reservation()
+            raise Cancelled()
+
+    def release_reservation(self):
+        if self._reserved:
+            self._reserved = False
+            _SOLVER_SLOTS.release()
+
     def _optimize(self, instance, budget: float, on_solution):
         while self._crowded() and not self.cancel.is_set():
             if self._remaining() < .05:
@@ -308,15 +349,33 @@ class Nester:
             time.sleep(.05)
         if self.cancel.is_set():
             raise Cancelled()
+        # Native calls cannot always stop between solutions. Bound their total,
+        # even when a new request starts while old calls are still running out.
+        if self._reserved:
+            self._reserved = False
+        else:
+            while not _SOLVER_SLOTS.acquire(timeout=.05):
+                if self.cancel.is_set():
+                    raise Cancelled()
+                if self._remaining() < .05:
+                    return
+        if self.cancel.is_set() or self._remaining() < .05:
+            _SOLVER_SLOTS.release()
+            if self.cancel.is_set():
+                raise Cancelled()
+            return
         ir = self.ir
-        p = ir.OptimizeParameters()
-        # A run may use half of the free memory. That only shortens very long ones.
-        p.time_limit = max(0.05, min(float(budget), self._remaining(), free_memory() / 2 / _GROWTH))
-        p.verbosity_level = 0
-
-        context = copy_context()    # the solver calls back from threads of its own
-        publishing, finished, errors = threading.Lock(), threading.Event(), []
-        over = threading.Event()    # given up, set under the lock
+        try:
+            p = ir.OptimizeParameters()
+            # A run may use half of the free memory. That only shortens very long ones.
+            p.time_limit = max(0.05, min(float(budget), self._remaining(), free_memory() / 2 / _GROWTH))
+            p.verbosity_level = 0
+            context = copy_context()    # the solver calls back from threads of its own
+            publishing, finished, errors = threading.Lock(), threading.Event(), []
+            over = threading.Event()    # given up, set under the lock
+        except BaseException:
+            _SOLVER_SLOTS.release()
+            raise
 
         def cb(output):
             with publishing:
@@ -330,17 +389,25 @@ class Nester:
                 pass
             except Exception as e:
                 errors.append(e)
-            finished.set()
+            finally:
+                finished.set()
+                _SOLVER_SLOTS.release()
 
         # The solver cannot be interrupted between two solutions. After Stop
         # it runs out in a thread of its own, and nothing it finds then counts.
-        p.new_solution_callback = cb
-        threading.Thread(target=solve, name="OrcaNest solver", daemon=True).start()
-        latest = time.time() + p.time_limit + _PATIENCE if self.give_up else float("inf")
+        try:
+            p.new_solution_callback = cb
+            threading.Thread(target=solve, name="OrcaNest solver", daemon=True).start()
+        except BaseException:
+            _SOLVER_SLOTS.release()
+            raise
+        latest = min(self.deadline, time.time() + p.time_limit) + _PATIENCE if self.give_up else self.deadline + _PATIENCE
+        if self._probing:
+            latest = min(latest, self.deadline)
         while not finished.wait(.05):
             if self.cancel.is_set() or time.time() > latest:
                 break
-        if self.give_up and not finished.is_set():
+        if not finished.is_set():
             self.left.append(finished)
             with publishing:    # a layout on its way still counts, a later one does not
                 over.set()
@@ -350,7 +417,7 @@ class Nester:
         for e in errors:
             if not isinstance(e, RuntimeError):
                 raise e
-            self._note(f"solver error: {str(e)[-120:]}")    # solver-internal geometry failure: skip this config
+            self._note(f"solver error: {e}")    # solver-internal geometry failure: skip this config
 
     def _items(self, solution, turn: int = 0) -> list[Placement]:
         if solution.number_of_bins() == 0:
@@ -367,9 +434,10 @@ class Nester:
         """As many copies as possible, for single parts."""
         self._note(tr(f"Knapsack {way.name} · Up to {count_text(self.upper)} ({budget:.1f}s)", f"背包求解 {way.name} · 最多 {self.upper} 件 ({budget:.1f}s)"))
         try:
-            inst = self._builder(self.Objective.Knapsack, self._bed_shape(), way, self.upper)
+            inst = self._builder(self.Objective.Knapsack, self._bed_shape(), way, self.upper,
+                                 more=min(.002, self.round * 1e-4))
         except RuntimeError as e:
-            self._note(f"instance error: {str(e)[-120:]}")
+            self._note(f"instance error: {e}")
             return
 
         def on_sol(sol):
@@ -394,7 +462,7 @@ class Nester:
         try:
             inst = self._builder(self.Objective.Feasibility, self._bed_shape(), way, n, turn=turn, more=more)
         except RuntimeError as e:
-            self._note(f"instance error: {str(e)[-120:]}")
+            self._note(f"instance error: {e}")
             return False
 
         def on_sol(sol):
@@ -422,7 +490,7 @@ class Nester:
         try:
             inst = self._builder(obj, bin_shape, way, n)
         except RuntimeError as e:
-            self._note(f"instance error: {str(e)[-120:]}")
+            self._note(f"instance error: {e}")
             return False
 
         def on_sol(sol):
@@ -455,7 +523,7 @@ class Nester:
             self._optimize(self._builder(self.Objective.OpenDimensionXY, self.ir.build_rectangle(0, side, 0, side),
                                          way, n, aspect=(y1 - y0) / (x1 - x0)), budget, on_sol)
         except RuntimeError as e:
-            self._note(f"instance error: {str(e)[-120:]}")
+            self._note(f"instance error: {e}")
         except Cancelled:
             pass    # the smallest group so far will do
         return best
@@ -468,10 +536,44 @@ class Nester:
         else:
             self._note(tr(f"Area upper bound · {bound}", f"面积估算上限 {bound}"))
         try:
-            self._search()
+            if self.checked:
+                self.history.append((self._elapsed(), len(self.checked)))
+                if self.on_layout:
+                    self.on_layout(self.checked)
+                if self.needs_search:
+                    self._prefer_improvement()
+            if self.needs_search:
+                self._search()
         except Cancelled:
             self._note(tr("stopped by user", "用户已停止求解"))
-        return NestResult(self.checked, self._elapsed(), self.history, self.log, self.area_sets, len(self.best))
+        finally:
+            self.release_reservation()
+        return NestResult(self.checked, self._elapsed(), self.history, self.log, self.area_sets, len(self.best),
+                          {"asked": self.asked, "round": self.round + 1})
+
+    def _prefer_improvement(self):
+        """Briefly try larger *freely rearranged* layouts, then keep the old independent path."""
+        floor = self.seed_count // self.per_set
+        if floor >= self.upper or self._remaining() <= .05:
+            return
+        deadline = self.deadline
+        self.deadline = min(deadline, time.time() + min(2.0, .12 * self.params.time_limit))
+        before = len(self.checked)
+        self._probing = True
+        try:
+            # Alternate a larger jump and the adjacent count on continuation.
+            targets = list(dict.fromkeys([min(self.upper, floor + max(2, (self.upper - floor) // 4)), floor + 1]))
+            if self.round % 2:
+                targets.reverse()
+            for n in targets:
+                self._on_bed(n, min(.5, max(.05, self._remaining() / len(targets))))
+        finally:
+            self.deadline = deadline
+            self._probing = False
+        if len(self.checked) == before:
+            # A failed preference must not lock the search at N+1, nor let an
+            # unvalidated solver score suppress the usual independent exploration.
+            self.best = []
 
     def _try(self, n: int, where: str, way: Way, budget: float) -> bool:
         """Ask for n copies or sets, on the bed or in a strip along x or y."""

@@ -23,6 +23,7 @@ OrcaNest uses the real outline, so concave parts interlock. The closer a part is
 - **Keeps clear of real supports.** It slices in the background to get their shape, so a branch on one side only takes space on that side.
 - **Groups small batches in the middle.** Set a limit, and the parts are pulled together in the centre of the bed.
 - **Checks the result** against the original geometry before anything is applied.
+- **Keeps a qualified layout while searching again.** Stop and continue with another search budget; compare every result with the original plate.
 - **Works in your open project.** Apply, slice, or undo the whole layout with one click.
 
 ![The OrcaNest window with a nested kit of brackets and clips. Supports are translucent](docs/images/window.png)
@@ -41,10 +42,12 @@ To install by hand, download the `.whl` from [Releases](https://github.com/hyyz1
 
 1. Put one of each part on the plate, or as many as one kit needs.
 2. Press **Space** on the plate, type `OrcaNest`, press Enter.
-3. Check the quantity per set and click **Optimize**. Stop whenever the result is good enough.
+3. Check the quantity per set and click **Optimize**. Stop whenever the result is good enough, or use **Continue** to add the currently selected search time.
 4. Click **Apply** or **Apply and slice**.
 
 With supports, **Optimize** first pauses Orca for a few seconds to export a copy of the project, then slices it in the background. That usually takes less than a minute. The outlines are kept until you quit Orca, so changing quantities or spacing does not slice again.
+
+Progress shows **30 parts (was 18)**, this round's time on the right and **Last find 5 min ago** below. Kits show sets; filling gaps highlights additions and dims the retained layout-object count. Hover for total parts, quantity change and percentages. A reduction marks the original count in orange, with neutral application buttons and no default Enter action; the tooltip identifies losses. Previews update at most once a second. The log keeps key stages, complete warnings and errors, and one final timing summary per round; technical search traces stay in debug records. Support outlines, including painted support and variable layer height, are reused within the same modal window; hidden inputs are regenerated in a new window.
 
 ## Good to know
 

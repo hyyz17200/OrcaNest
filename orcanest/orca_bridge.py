@@ -195,13 +195,14 @@ def _preset_values(host):
     return [{key: preset.config_value(key) for key in preset.config_keys()} for preset in presets if preset]
 
 
-def _fingerprint(obj, row, presets) -> str | None:
+def _fingerprint(obj, row, presets, *, visible_only=False) -> str | None:
     """Stands for everything that shapes an object's support, apart from its pose.
 
     None if part of it is hidden from plugins: painted support, or a layer height profile.
     """
     volumes = obj.volumes()
-    if obj.is_fdm_support_painted() or obj.has_custom_layering() or any("PAINT" in str(v.type()).upper() for v in volumes):
+    if not visible_only and (obj.is_fdm_support_painted() or obj.has_custom_layering()
+                             or any("PAINT" in str(v.type()).upper() for v in volumes)):
         return None
     digest = hashlib.sha256(repr([presets, row["ranges"], {k: obj.config_value(k) for k in obj.config_keys()}]).encode())
     for volume in volumes:
@@ -239,6 +240,7 @@ class LiveProject(Scene):
         self.rotations = {}
         self.cut = set()      # objects that Orca still links to the other pieces of a cut
         self.supported = {}   # objects printed with support or raft: their fingerprints
+        self.support_inputs = {}  # visible inputs, also when hidden paint prevents sharing
         self.rows = rows
         self.filaments = set(plate.changes)
         layers = []
@@ -285,6 +287,7 @@ class LiveProject(Scene):
             if has_support(self.object_settings.get(oid, {})):
                 presets = presets or _preset_values(host)
                 self.supported[oid] = _fingerprint(obj, row, presets)
+                self.support_inputs[oid] = self.supported[oid] or _fingerprint(obj, row, presets, visible_only=True)
             first = instances[local[0]]
             # Orca clones the last global instance when growing the count.
             if all(item.printable for item in info.items) and all(
@@ -310,14 +313,14 @@ class LiveProject(Scene):
         self.avoid_prime_tower = self.prints_tower and bed is not None and bed.prime_tower is not None
         self._unshared = object()
 
-    def same_as(self, other) -> bool:
+    def same_as(self, other, *, allow_unshared=False) -> bool:
         """Whether a layout computed for one reading of the project still fits the other."""
         # The signature holds mesh IDs and sizes only. The user may have edited
         # a mesh in place since, so compare the vertices too.
-        return ((self.stamp, self.plate, self.rows, self.cut, self.supported)
-                == (other.stamp, other.plate, other.rows, other.cut, other.supported)
+        return ((self.stamp, self.plate, self.rows, self.cut, self.supported, self.support_inputs)
+                == (other.stamp, other.plate, other.rows, other.cut, other.supported, other.support_inputs)
                 and self.bed() == other.bed()
-                and None not in self.supported.values()
+                and (allow_unshared or None not in self.supported.values())
                 and self.meshes.keys() == other.meshes.keys()
                 and all(np.array_equal(a, b) for key in self.meshes
                         for a, b in zip(self.meshes[key], other.meshes[key])))
@@ -376,6 +379,8 @@ class LiveProject(Scene):
                 or result.job.project is not self or not self.targets.issuperset(result.job.ids)):
             raise ValueError(tr("Optimize again and check the layout.", "请重新优化并检查排版"))
         if signature(host) != self.stamp:
+            raise ValueError(_changed())
+        if not self.same_as(LiveProject(host, self.rows, self.plate), allow_unshared=True):
             raise ValueError(_changed())
         groups = [[] for _ in result.job.ids]
         for placement in result.placements:

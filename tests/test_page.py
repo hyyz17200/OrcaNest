@@ -29,7 +29,8 @@ class El {
 const known={}, sent=[];
 globalThis.document={getElementById:id=>known[id]??=new El, createElement:()=>new El, createElementNS:()=>new El,
   createTextNode:()=>new El, querySelectorAll:()=>[]};
-globalThis.window={orca:{postMessage:m=>sent.push(m),onMessage(){}}};
+const listeners={};
+globalThis.window={orca:{postMessage:m=>sent.push(m),onMessage(){}},addEventListener:(kind,fn)=>listeners[kind]=fn};
 Object.assign(globalThis,{innerWidth:900,innerHeight:700,setTimeout(){},setInterval(){},clearTimeout(){},clearInterval(){},
   requestAnimationFrame(){},cancelAnimationFrame(){}});
 for(const id of ['keep','extras','hold','avoid_supports','avoid_prime_tower']) document.getElementById(id).checked=false;
@@ -72,8 +73,8 @@ console.log(JSON.stringify([on,ticks()]));
 
 
 @pytest.mark.parametrize("chinese, texts", [
-    (True, ["保留 24 + 新增 8 = 32 件", "2 套 · 保留 24 + 新增 6 = 30 件", "没有找到能再放一套的空位", "2 件"]),
-    (False, ["24 kept + 8 added = 32 parts", "2 sets · 24 kept + 6 added = 30 parts", "No room found for more", "2 parts"]),
+    (True, ["新增 8 件", "新增 2 套", "未找到新增布局", "2 件"]),
+    (False, ["Added 8 parts", "Added 2 sets", "No additions found", "2 parts"]),
 ])
 def test_count_tells_kept_from_added(chinese, texts):
     out = run("""

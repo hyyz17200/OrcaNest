@@ -151,7 +151,7 @@ def test_no_more_than_two_given_up_runs_are_left_when_a_question_starts(monkeypa
     assert len(slow.runs) == 4 and len(slow.late) >= 1
 
 
-def test_a_new_search_does_not_wait_for_the_runs_of_the_last_one(monkeypatch):
+def test_a_new_search_respects_the_shared_limit_of_native_runs(monkeypatch):
     monkeypatch.setattr(nesting, "_PATIENCE", 0)
     slow, cancel = SlowSolver(), threading.Event()
     first = slow.nester(monkeypatch, give_up=True, cancel=cancel)
@@ -159,13 +159,17 @@ def test_a_new_search_does_not_wait_for_the_runs_of_the_last_one(monkeypatch):
         slow.ask(first)
     cancel.set()
     second = slow.nester(monkeypatch, give_up=True, cancel=threading.Event())
+    second.deadline = nesting.time.time() + .2
     started = nesting.time.time()
     slow.ask(second)
-    assert nesting.time.time() - started < 1 and len(slow.runs) == 4 and len(second.best) == 4
+    assert nesting.time.time() - started < 1 and len(slow.runs) == 3 and not second.best
     slow.go_on.set()
     for run in slow.runs:
         run.join(5)
-    assert slow.late == ["ignored"] * 4 and (len(first.checked), len(second.checked)) == (3, 4)
+    second.deadline = nesting.time.time() + 1
+    slow.ask(second)
+    assert len(slow.runs) == 4 and len(first.checked) == 3 and len(second.checked) == 50
+    assert slow.late == ["ignored"] * 3
 
 
 def test_solver_errors_reach_the_search(monkeypatch):

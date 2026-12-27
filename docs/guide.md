@@ -11,11 +11,21 @@ For installation and a quick start, see the [README](../README.md).
    - Parts you untick stay where they are, and the layout goes around them. To keep all parts and only add more, see [Keep the current layout](#keep-the-current-layout).
    - Greyed-out parts cannot be arranged. The copies on this plate must be printable, and all copies must have the same scale and mirroring.
    - Parts with a **support** tag [keep clear of their supports](#supports).
-3. **Click Optimize.** The preview updates whenever more complete sets fit. OrcaNest checks every layout on the original outlines before it shows it, drops parts that conflict and keeps only complete sets, so the preview never promises more than you get. You can stop at any time. The search is time-limited and does not guarantee the best possible layout.
+3. **Click Optimize.** OrcaNest checks candidates on the original outlines before display and keeps only complete sets. Running previews and logs update at most once a second; stopping, completion and errors appear immediately. You can stop at any time. The search is time-limited and does not guarantee the best possible layout.
 4. **Click Apply or Apply and slice.** The one you used last is highlighted. OrcaNest makes sure that the project has not changed, then writes each position and reads it back. It never saves the project. Check the result in Orca and save it yourself.
 5. **Undo the whole layout.** After applying, Orca shows a notification in the lower right corner. **Undo layout** takes you back to the state before, in about 11 s for 60 parts. The notification disappears after about five minutes, or stays if slicing gave warnings. If you have moved parts or changed quantities since, OrcaNest refuses, so that your own changes are not lost.
 
-Optimize again after changing parts or settings. If you close the window without applying, the result is kept until you quit Orca. As long as the project has not changed, open OrcaNest again and apply it. Parts with painted supports or variable layer height are the exception.
+**Continue** adds the currently selected **Longest search** budget. It retains the best qualified preview and adds active search time, excluding pauses and waiting. The right side shows only this round, such as **21/60 s**. Below the count, **Last find 5 min ago** measures active time since the qualified part or complete-set count increased; equal counts do not restart it. Ages under a minute use seconds; longer ages use whole minutes (311 seconds is 5 min). Before a first result it says **Finding a layout…**; an unchanged qualified seed says **Nothing better yet**. Changing only the duration keeps the result usable. Changing constraints switches the button to **Optimize again**. If the model, plate or printer changed, reopen the window to read it again.
+
+The main line shows the qualified count and a smaller original count: **30 parts (was 18)**. Kits show only complete sets here. Hover for total parts, net quantity change and percentage; a zero or unqualified baseline has no improvement percentage. An original plate that fails current constraints is explicitly marked. Filling gaps emphasizes additions and dims the retained layout-object count. Continuing keeps the first baseline. If you close without applying, a result can be restored while the project is unchanged; painted supports and variable layer height are exceptions.
+
+Retained layouts use layout-object counts, without estimating bodies inside an assembly. Their percentage is explicitly labelled as growth by layout-object count. When constraints change, a previous preview is only a private proposal until it passes the new exact checks. An unchanged modal window keeps its project identity and support outlines. Visible input changes invalidate them; hidden paint and layer-height contents are not shared across windows.
+
+Before normal searching, OrcaNest checks all selected parts against each other, the bed and every fixed obstacle, including support directions, quantity limits, kit ratios and safe instance counts across plates. Gaps or edge problems between unselected fixed objects get a separate warning; they do not disqualify a selected arrangement that passes the same checks as a new result. Qualification then covers the selected parts, not the whole plate. Filling gaps retains its existing scope and rules. A qualified arrangement provides a fallback and wins a tie. The search briefly tries larger freely rearranged counts, then returns to independent search within the same budget. Every new solver improvement still passes the existing exact checks.
+
+On completion the main line keeps the same style; the round clock and last-find age disappear, while exact spacing and edge clearance remain below it. A smaller result marks its original count in orange; the tooltip explicitly identifies fewer parts or sets and affected objects. Both application buttons lose their highlight and Enter cannot apply that result; an explicit click remains available without a confirmation dialog. Actionable warnings and errors wrap in full. A narrow column can wrap the smaller suffix, and long feedback can scroll while action buttons stay visible. A failed or stopped continuation retains a wholly rechecked best result for application. Changed or invalid inputs still block it. Restored results bind to the new window's message sequence before application.
+
+If copies of a selected model rest on different faces, a warning names the affected objects before application: the search uses the first copy's placement face. This is only a warning. Ordinary rotations around Z, unticked objects and objects kept in place do not trigger it.
 
 **Apply and slice** adds the print time and the filament weight to the notification. If Orca reports warnings or slicing fails, the notification says so. The layout stays and can still be undone. Orca's "too close to others" message compares convex hulls and appears for every interlocked layout, so it does not count as a warning.
 
@@ -27,14 +37,16 @@ Optimize again after changing parts or settings. If you close the window without
 | Margin | Smallest distance from a part to the edge of the bed | 3 mm |
 | Rotate | Allowed angles, starting from the template's current direction | Free |
 | Limit | Most parts or sets to place. Leave it empty to fill the plate | None |
-| Advanced → Longest search | Search time. It ends earlier when the limit is reached or you click **Stop** | 120 s |
+| Advanced → Longest search | Budget added for each start or continuation; can end earlier at the quantity limit or **Stop** | 120 s |
 | Advanced → Keep the current layout, only fill the gaps | [Moves nothing](#keep-the-current-layout) and adds more parts around what is there | Off |
 
 **Rotate** offers Free, 45° steps, 90° steps, 0° / 180° and Off. Supports change with the angle, and each direction has to be sliced on its own. Parts with supports therefore only turn in multiples of 90°. To keep them as they are, tick **Do not rotate parts with support** under **Advanced**. To place a long part diagonally, turn it by 45° in Orca before you open OrcaNest.
 
+A short hint next to **Rotate** follows the selected supported objects and their actual rotation restrictions. It is hidden when no selected object has a support restriction.
+
 **Skirt.** Orca does not print a plate whose skirt leaves the bed. If the margin is too small for the skirt and for outer brims, which lie inside it, OrcaNest uses a larger margin and says so below the result.
 
-**Small batches.** When a limit leaves room on the plate, OrcaNest takes about 5 s more to pull the parts together in the middle of the bed. A full plate is centred as a whole. If a fixed part, the prime tower or an excluded area is in the way, the parts stop as close to the middle as they can.
+**Small batches.** When a limit leaves room on the plate, OrcaNest uses remaining search time to pull an improved layout together in the middle of the bed. A full plate is centred as a whole. Fixed parts, prime towers and excluded areas limit that move. A qualified current arrangement that ties the search result keeps its original positions.
 
 ### Keep the current layout
 
@@ -44,7 +56,7 @@ Tick **Keep the current layout, only fill the gaps** under **Advanced** if you p
 - **The ticks say which parts to add.** If the plate has several kinds of parts, the option clears all ticks so that you can choose, and starts with one of each per set. When you turn it off, your earlier ticks and numbers come back.
 - **Limit** and **Per set** only count the added parts.
 - **Parts that are already too close** to each other or to the edge get the usual red marks. They do not stop the search and are not moved. New parts keep the full spacing and margin, to these parts as well.
-- **The result** shows both numbers, such as 18 kept + 8 added = 26 parts. **Apply** only adds copies, and **Undo layout** removes them again. The smallest gap includes the one between added and kept parts.
+- **The result** highlights the added parts or complete kits and lists the retained baseline separately. A compound object is counted as a retained layout object; OrcaNest does not guess how many pieces it contains. If retained parts fail current constraints, qualification refers only to the new parts. **Apply** only adds copies, and **Undo layout** removes them again. The smallest gap includes the one between added and kept parts.
 - **All copies of the part must be printable**, also those on other plates. Otherwise Orca adds none, and OrcaNest says so before the search.
 - The option is off again the next time you open the window.
 
@@ -73,11 +85,21 @@ Parts with supports, enforced support layers or a raft have a **support** tag ne
 
 Good to know:
 
-- **Nothing is sliced twice.** The outlines are kept until you quit Orca, so a new quantity or spacing goes straight to the search. Only changes to the model, its tilt or the slicing settings need new ones. Parts with painted supports or variable layer height are sliced again each time you open the window.
+- **Reusable outlines stay in memory.** Within the same modal window, quantities, spacing and continuation reuse unchanged outlines, including painted support and variable layer height. New rotation poses are sliced only when missing. Visible model, tilt or support-setting changes invalidate the snapshot. Hidden paint and layer-profile contents are conservatively regenerated in a new window. No support cache is saved to disk.
 - **Parts that stay in place** are avoided together with their supports.
 - **Directions that do not fit on the bed** are left out. A note below the result says so.
 - **If reading the supports fails**, OrcaNest names the part and the angle. It never treats this as "no support". You can untick **Keep clear of supports** under **Advanced** to use only the model outlines and the extra room you entered.
 - The red marks before optimizing do not include supports.
+
+### Timing and diagnostics
+
+Each finished round adds one localized timing summary, with preparation, support extraction when needed, solving and exact checks. Detailed measurements stay in the local `orcanest.timing` debug logger and the session's last 20 debug records: native project reads, export, preparation, support cache hits and slices, solver setup, solving, first and best qualified-result milestones, validation, preview generation, finalization and application when those stages ran. The page also keeps its drawing counters in `debugTimings`. No timing file is written automatically.
+
+The window log contains key stages, the final qualified count and complete warnings or errors. It does not append each candidate, strategy attempt, support area or technical coordinate. Those original traces remain in the result's `log` and the local `orcanest.solver` debug logger. Counts and the clock already show live progress; normal completion adds only one combined result/timing summary. Neither log filtering nor display batching skips candidate checks.
+
+After slicing, the status changes to preparation, waiting for an earlier round to finish, or final checks as those stages actually begin. Each stage shows its own elapsed seconds, refreshed once per second. Waiting does not count as active search time; a measured wait of at least 0.1 seconds joins the same round summary instead of adding another log line.
+
+Durations use measured intervals; milestones are timestamps relative to the request, not additional durations. Exact candidate checks are subtracted from solver wall time in the stage summary. Active search time includes those checks and any final solver compaction, but excludes support extraction and pauses. Read measurements can precede the request stopwatch. The debug record does not sum these overlapping concepts into a fictitious total. Drawing a candidate less often does not reduce candidate validation.
 
 ### Brims and extra room
 
@@ -171,7 +193,7 @@ If you change the search, `python tools/benchmark.py` shows how many parts it pl
 - Printers with two nozzles are only checked by slicing in Orca, not on real hardware.
 - Slicing in the background is only tested on Windows. OrcaNest needs permission to run `orca-slicer`. If you choose No, Orca disables the plugin.
 - OrcaNest warns about projects that print by object. The toolhead needs clearance there, which a dense layout does not leave. It also warns about spiral vase mode, where Orca prints only one part per plate unless it prints by object.
-- After you click **Stop**, only the final checks still have to finish. The solver ends its current step in the background and keeps the processor busy until then, for 20 s at most. With many kept or fixed parts it can take minutes, and [Keep the current layout](#keep-the-current-layout) can leave such steps behind after a full search as well.
+- After **Stop**, final checks still have to finish. A native solver call may keep running in the background, especially with many fixed obstacles. Late results are ignored. At most three native calls may run across all rounds together; a continuation waits for a slot before its search clock starts if earlier calls still occupy them. Waiting is cancellable and excluded from active search time. The nominal step limit is 20 s, but the native library can overrun it.
 - The longer a single step of the search runs, the more memory it takes. OrcaNest limits a step to 20 s, or less if free memory is very short.
 - After you apply the layout, Orca itself needs about 200 MB for every copy and million faces. If your model has very many faces and memory is short, right-click it in Orca and reduce them with **Simplify Model** first.
 - PackingSolver is an abi3 build and depends on `python3.dll`, while the Python in Orca only comes with `python312.dll`. OrcaNest includes the official CPython 3.12 forwarder `python3.dll` (PSF license) and uses it only if the normal import fails (see `_compat.py`).
