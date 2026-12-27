@@ -2,7 +2,7 @@
 
 [简体中文](guide.zh-CN.md)
 
-For installation and a quick start, see the [README](../README.md).
+For installation and a quick start, see the [README](../README.md). What is new in each version is in the [changelog](../CHANGELOG.md).
 
 ## Use
 
@@ -46,7 +46,7 @@ A short hint next to **Rotate** follows the selected supported objects and their
 
 **Skirt.** Orca does not print a plate whose skirt leaves the bed. If the margin is too small for the skirt and for outer brims, which lie inside it, OrcaNest uses a larger margin and says so in the log and the tooltip of the result.
 
-**Small batches.** When a limit leaves room on the plate, OrcaNest uses remaining search time to pull an improved layout together in the middle of the bed. A full plate is centred as a whole. Fixed parts, prime towers and excluded areas limit that move. A qualified current arrangement that ties the search result keeps its original positions.
+**Small batches.** When a limit leaves room on the plate, OrcaNest uses up to about 5 s of the remaining search time to pull a better layout together in the middle of the bed. A full plate is centred as a whole. Fixed parts, prime towers and excluded areas limit that move. If the current arrangement fits the settings and the search finds no more parts, everything stays where it is and nothing is pulled together.
 
 ### Keep the current layout
 
