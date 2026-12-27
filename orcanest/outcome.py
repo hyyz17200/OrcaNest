@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import geometry as geo, validator
 from .project3mf import Placement
-from .i18n import count_text, tr
+from .i18n import count_text, object_text, tr
 
 
 @dataclass
@@ -24,11 +25,23 @@ class Baseline:
     retained: int = 0
     counts: tuple[int, ...] = ()
     fixed_issues: int = 0
+    filling: bool = False
     placements: list[Placement] = field(default_factory=list, repr=False)
 
     def message(self):
         return {key: getattr(self, key) for key in ("count", "sets", "valid", "fixed_valid", "objects",
-                                                   "kept_objects", "reason", "retained", "counts", "fixed_issues")}
+                                                   "kept_objects", "reason", "retained", "counts", "fixed_issues")} | {
+            "notice": self.notice()}
+
+    def notice(self):
+        """What to look at among the parts that stay, or nothing."""
+        if self.fixed_valid:
+            return ""
+        if n := self.fixed_issues:
+            return tr(f"{n} conflict{'' if n == 1 else 's'} among parts that stay. Please check.",
+                      f"{'保留' if self.filling else '未勾选'}的零件有 {n} 处距离不足，请核对")
+        return tr("A part that stays has support at the edge of the bed. Please check.",
+                  f"{'保留' if self.filling else '未勾选'}的零件有支撑碰到热床边缘，请核对")
 
 
 def rules(job):
@@ -81,7 +94,7 @@ def verified(job, params, placements):
 
 
 def assess(job, params):
-    project, baseline = job.project, Baseline()
+    project, baseline = job.project, Baseline(filling=bool(job.kept))
     if project is None:
         return baseline
     objects = project.objects
@@ -140,10 +153,10 @@ def details(result):
     if not result.count:
         return comparison(result)
     def units(n, objects=False):
-        return tr(f"{n} layout objects", f"{n} 个排版对象") if objects else count_text(n)
+        return object_text(n) if objects else count_text(n)
     def amount(n, sets):
         text = units(n, b.objects)
-        return tr(f"{sets} complete sets · ", f"{sets} 完整套 · ") + text if sum(result.job.quantities) > 1 else text
+        return tr(f"{sets} complete set{'' if sets == 1 else 's'} · ", f"{sets} 完整套 · ") + text if sum(result.job.quantities) > 1 else text
     keep = bool(result.job.kept)
     original = tr("kept ", "保留 ") + units(b.count, b.kept_objects) if keep else amount(b.count, b.sets)
     delta = result.count if keep else result.count - b.count
@@ -157,7 +170,7 @@ def details(result):
     text += "\n" + (tr("Qualified additions: ", "合格新增：") if keep else tr("Qualified result: ", "合格结果："))
     text += amount(result.count, result.sets) + tr(f" · Change {change}", f" · 数量变化 {change}")
     if not keep and sum(result.job.quantities) > 1:
-        text += tr(f" · {result.sets - b.sets:+d} sets", f" · {result.sets - b.sets:+d} 套")
+        text += " · " + ("+" if result.sets >= b.sets else "") + count_text(result.sets - b.sets, sets=True)
     if not b.valid:
         text += tr("\nCounts only; the original plate is not a qualified comparison.", "\n仅对照数量，原盘不作为合格提升基准")
     if not b.fixed_valid:
@@ -169,7 +182,7 @@ def details(result):
         text += tr("\nAlso kept: ", "\n另保留：") + units(b.retained, b.kept_objects)
     lost = reduction(result)["objects"]
     if lost:
-        text += tr("\nFewer copies: ", "\n减件对象：") + ", ".join(f"{o['name']} -{o['count']}" for o in lost)
+        text += tr("\nFewer copies: ", "\n减件对象：") + tr(", ", "、").join(map(_loss, lost))
     return text
 
 
@@ -179,10 +192,15 @@ def reduction(result):
         return dict(count=0, sets=0, objects=[], any=False)
     counts = [sum(p.part == i for p in result.placements) for i in range(len(result.job.ids))]
     project_objects = getattr(result.job.project, "objects", {})
-    lost = [dict(id=oid, name=getattr(project_objects.get(oid), "name", oid), count=before - after)
+    lost = [dict(id=oid, name=getattr(project_objects.get(oid), "name", oid), before=before, after=after)
             for oid, before, after in zip(result.job.ids, b.counts, counts) if before > after]
     count, sets = max(0, b.count - result.count), max(0, b.sets - result.sets)
-    return dict(count=count, sets=sets, objects=lost, any=bool(count or lost))
+    return dict(count=count, sets=sets, objects=lost, any=bool(count or sets))
+
+
+def _loss(entry):
+    name = re.sub(r"\.(stl|step|stp|obj|3mf|amf)$", "", entry["name"], flags=re.IGNORECASE) or entry["name"]
+    return name + tr(": ", "：") + f"{entry['before']} → {entry['after']}"
 
 
 def less_text(result):
@@ -197,7 +215,7 @@ def comparison(result):
     """One concise visible line; the full accounting belongs in the tooltip."""
     b, kit, keep = result.baseline, sum(result.job.quantities) > 1, bool(result.job.kept)
     def units(n, objects=False):
-        return tr(f"{n} layout objects", f"{n} 个排版对象") if objects else count_text(n)
+        return object_text(n) if objects else count_text(n)
     def amount(n, sets):
         return (count_text(sets, sets=True) + "/" if kit else "") + units(n, bool(b and b.objects))
     if not b or b.reason == "unavailable":
@@ -214,7 +232,7 @@ def comparison(result):
         delta = result.count - b.count
         change = less_text(result) if delta < 0 else tr("unchanged", "持平") if not delta else "+" + units(delta, b.objects)
         if kit and delta > 0:
-            change = f"+{result.sets - b.sets} " + tr("sets/", "套/") + change
+            change = "+" + count_text(result.sets - b.sets, sets=True) + "/" + change
         text = amount(result.count, result.sets) + " · " + change + tr(f" · was {original}", f" · 原 {original}")
     if b.valid and b.count:
         scope = tr(" objects", " 对象数") if keep and b.kept_objects else ""
@@ -222,34 +240,37 @@ def comparison(result):
     return text
 
 
-def warning(result, *, include_reduction=True):
-    b, notes = result.baseline, []
-    if b and not b.fixed_valid:
-        issues = str(b.fixed_issues) if b.fixed_issues else ""
-        notes.append(tr(f"Fixed objects need checking ({issues or 'support/edge'})",
-                        f"{'保留' if result.job.kept else '未选固定'}对象有{issues}处问题，需核对" if issues else "固定对象的支撑或边界需核对"))
-    if b and not b.valid:
-        notes.append(tr("Original layout fails current constraints", "原布局不符合当前约束"))
-    lost = reduction(result)
-    if lost["any"] and (include_reduction or not lost["count"] or (
-            sum(result.job.quantities) > 1 and not lost["sets"])):
-        notes.append(less_text(result) if lost["count"] else tr("Some objects will have fewer copies", "部分对象将减件"))
-    return " · ".join(notes)
+def warnings(result) -> list[str]:
+    """For the log. The page shows the first two itself, also while the search runs, and the last one in the tooltip."""
+    b, lost, notes = result.baseline, reduction(result)["objects"], []
+    if b and b.notice():
+        notes.append(b.notice())
+    if lost and len(result.job.ids) > 1:
+        notes.append(tr("Fewer copies: ", "减件对象：") + tr(", ", "、").join(map(_loss, lost)))
+    if b and not b.valid and b.reason != "unavailable" and not result.job.kept:
+        notes.append(tr("The layout from before does not fit these settings.", "原来的排列不符合现在的设置"))
+    return notes
+
+
+def pose_text(changes) -> str:
+    return changes and tr("All copies will lie like the first one, at the same height: ", "所有副本的朝向和高度会和首个副本一样：") + tr(
+        ", ", "、").join(entry["name"] for entry in changes)
 
 
 def pose_changes(project, recipe, keep=False):
-    """Warn about normalization of the placement face, excluding ordinary Z turns."""
+    """Copies that Apply will turn over or lift, because all of them get the face and height of the first."""
     changes = []
     if keep:
         return changes
     for oid in recipe:
         obj = project.objects[oid]
-        first = obj.items[0].transform[:3, :3]
+        first, height = obj.items[0].transform[:3, :3], obj.items[0].transform[2, 3]
         different = []
         for i, item in enumerate(obj.items[1:], 2):
             relative = item.transform[:3, :3] @ np.linalg.inv(first)
             angle = math.degrees(math.atan2(relative[1, 0], relative[0, 0]))
-            if not np.allclose(geo.rotation_z(angle)[:3, :3] @ first, item.transform[:3, :3], rtol=0, atol=1e-5):
+            if (abs(item.transform[2, 3] - height) > .01
+                    or not np.allclose(geo.rotation_z(angle)[:3, :3] @ first, item.transform[:3, :3], rtol=0, atol=1e-5)):
                 different.append(i)
         if different:
             changes.append(dict(id=oid, name=obj.name, instances=different))

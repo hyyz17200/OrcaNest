@@ -367,7 +367,7 @@ def test_each_round_has_one_short_timing_summary_and_detailed_measurements(plugi
 def test_compound_accounting_and_zero_baseline_text():
     from orcanest.i18n import chinese
     b = outcome.Baseline(count=2, valid=True, fixed_valid=True, kept_objects=True, reason="ok")
-    result = NS(baseline=b, count=3, sets=3, job=NS(kept=2, quantities=(1,)))
+    result = NS(baseline=b, count=3, sets=3, job=NS(kept=2, ids=("a",), quantities=(1,)))
     token = chinese.set(True)
     try:
         text = outcome.comparison(result)
@@ -376,7 +376,7 @@ def test_compound_accounting_and_zero_baseline_text():
         b.count = 0
         assert "%" not in outcome.comparison(result)
         b.count, b.valid = 2, False
-        assert "%" not in outcome.comparison(result) and "不符合当前约束" in outcome.warning(result)
+        assert "%" not in outcome.comparison(result) and outcome.warnings(result) == []
     finally:
         chinese.reset(token)
 

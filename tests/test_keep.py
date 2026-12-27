@@ -112,7 +112,7 @@ def test_kept_instances_count_towards_the_limit_of_orca(plugin_mod):
     session.join()
     assert (session.project.capacity("42"), session.project.capacity("42", keep=True)) == (4, 3)
     result = search(cap, win, request(max_count=""))
-    assert result["count"] == 3 and result["cap"].startswith("已新增 3 件") and "1000" in result["cap"]
+    assert result["count"] == 3 and result["hints"].startswith("已新增 3 件") and "1000" in result["hints"]
     close(cap, win)
     for _ in range(3):
         add_sibling(reg, 1)

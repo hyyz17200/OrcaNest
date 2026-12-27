@@ -25,8 +25,12 @@ def tr(en: str, zh: str) -> str:
     return zh if chinese.get() else en
 
 
+def object_text(n: int) -> str:
+    return tr(f"{n} layout object{'' if abs(n) == 1 else 's'}", f"{n} 个排版对象")
+
+
 def count_text(n: int, *, sets: bool = False) -> str:
     unit = tr("set", "套") if sets else tr("part", "件")
-    if not chinese.get() and n != 1:
+    if not chinese.get() and abs(n) != 1:
         unit += "s"
     return f"{n} {unit}"

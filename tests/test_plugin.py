@@ -891,7 +891,7 @@ def test_margin_grows_with_the_skirt(plugin_mod):
     add_model(pkg, reg, 7, "near the edge", 8, 6, [(3.5, 97)])
     cap, win, reg = solved(plugin_mod)
     note, session = "边距按 4 mm 计算，否则裙边会超出热床", cap.active.session
-    assert _wait(win, "result")["cap"] == note and note in [line for m in win.posted if m["type"] == "log" for line in m["line"].splitlines()]
+    assert _wait(win, "result")["hints"] == note and note in [line for m in win.posted if m["type"] == "log" for line in m["line"].splitlines()]
     limit = _wait(win, "preview")["svg"].split('fill="none"')[0].rsplit('d="', 1)[1]       # the dashed line
     assert session.result.params.margin == 4 and "252" in limit and "253" not in limit
     win.kw["on_message"](dict(type="inspect", revision=1, params={"margin": 3}))
@@ -899,7 +899,7 @@ def test_margin_grows_with_the_skirt(plugin_mod):
     win.posted.clear()
     win.kw["on_message"]({"type": "start", "recipe": {"42": 1}, "params": {"max_count": 2, "time_limit": 1, "margin": 5}})
     session.join()
-    assert _wait(win, "result")["cap"] == "" and session.result.params.margin == 5
+    assert _wait(win, "result")["hints"] == "" and session.result.params.margin == 5
     win.close()
     wait_closed(cap)
 
@@ -1472,7 +1472,7 @@ def test_closing_during_search_keeps_the_best_layout(plugin_mod, monkeypatch):
 
 def test_note_when_the_limit_of_orca_ended_the_search(plugin_mod):
     cap, win, reg = solved(plugin_mod)
-    assert _wait(win, "result")["cap"] == ""    # the user knows about their own limit
+    assert _wait(win, "result")["hints"] == ""    # the user knows about their own limit
     session = cap.active.session
     res = session.result
     for params, sets, area, expected in (

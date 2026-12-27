@@ -122,7 +122,7 @@ class Window:
         self.capability = capability
         self.config = {}
         self.params = {}
-        self.view = {}      # the size and column width that the user chose
+        self.view = {}      # the size, column width and open sections that the user chose
         self.session = Session(self.post)
         self.closed = threading.Event()
         self.last = capability.last
@@ -203,6 +203,11 @@ class Window:
             if self.closed.is_set() or self.plan is not None:
                 return
             if kind in ("copy", "cancel", "discard", "apply") and msg.get("run") != self.session._client_run:
+                if kind == "apply" and msg.get("run") is not None:
+                    # The page drops this answer if it has moved on to another run since.
+                    self.post({"type": "error", "run": msg["run"], "retain": False, "message": tr(
+                        "This layout was not applied, because it no longer matches the window. Optimize again.",
+                        "这个布局和窗口的状态对不上，没有应用。请重新优化")})
                 return
             if (kind == "start" and msg.get("run") is not None and self.session._client_run is not None
                     and msg["run"] <= self.session._client_run):
@@ -213,7 +218,8 @@ class Window:
                 from .orca_bridge import LiveProject
                 project = LiveProject(orca.host, self.rows, self.plate)
                 self.session.read_seconds += time.perf_counter() - started
-                self.post({"type": "init", "params": self.params.copy(), "column": self.view.get("column", 0)})
+                self.post({"type": "init", "params": self.params.copy(), "column": self.view.get("column", 0),
+                           "advanced": self.view.get("advanced") is True, "log": self.view.get("log") is True})
                 self.session.load(project, self.path, self.config, self.capability.temporary_clearances,
                                   self.last, self.capability.outlines, self.capability.projected)
                 self.last = self.capability.last = None
@@ -227,6 +233,8 @@ class Window:
                 self.view["size"] = [msg["width"] + self.frame[0], msg["height"] + self.frame[1]]
             elif kind == "column":
                 self.view["column"] = msg["width"]
+            elif kind == "sections":
+                self.view.update({key: msg.get(key) is True for key in ("advanced", "log")})
             elif kind == "inspect" and self.session.memory:
                 self.session.inspect(msg["revision"], msg["params"])
             elif kind == "restored":

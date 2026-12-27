@@ -9,7 +9,7 @@ from page_window import PageWindow
 
 VIEW = """
 const view=()=>({count:$('count').textContent,was:$('was').textContent,wasClass:$('was').className,
-  round:$('roundTime').textContent,roundHidden:$('roundTime').hidden,status:$('status').textContent,
+  round:$('roundTime').textContent,roundHidden:$('roundTime').hidden,status:$('status').textContent,advice:$('advice').textContent,statusTitle:$('status').title,
   details:$('count').title,warning:$('resultWarning').textContent,haveResult});
 const base={count:18,sets:18,counts:[18],valid:true,fixed_valid:true};
 """
@@ -26,9 +26,9 @@ advance(21000);console.log(JSON.stringify(view()));
     assert state["count"] == ("30 件" if chinese else "30 parts")
     assert state["was"] == ("（原 18 件）" if chinese else "(was 18)")
     assert state["round"] == ("21/60 秒" if chinese else "21/60 s")
-    duration = f"{age} 秒" if age < 60 else f"{age // 60} 分钟"
-    english = f"{age} s" if age < 60 else f"{age // 60} min"
-    assert state["status"] == (f"上次提升 {duration}前" if chinese else f"Last find {english} ago")
+    duration, english = {0: ("刚刚", "just now"), 59: ("50 秒前", "50 s ago"), 60: ("1 分钟前", "1 min ago"),
+                         119: ("1 分钟前", "1 min ago"), 311: ("5 分钟前", "5 min ago")}[age]
+    assert state["status"] == (f"上次提升 {duration}" if chinese else f"Last find {english}")
     assert not any(word in state["count"] + state["was"] + state["status"] for word in ("+12", "%", "total", "Optimizing", "累计"))
     assert "+12" in state["details"] and "+66.7%" in state["details"]
 
@@ -89,16 +89,17 @@ def test_final_details_and_complete_multiline_safety_messages_remain_available()
     out = run(CLOCK + VIEW + r"""
 load(part('a',18,1));$('start').click();preview({baseline:base});
 const warning='Support of a long model touches the bed edge. '+('check every side; '.repeat(25))+'\nSecond warning, complete.';
-finish(30,{baseline:base,details:'30 qualified parts, was 18; +12 parts (+66.7%)',warning:'Fixed objects need checking',
-  safety_warning:'Fixed objects need checking',cap:warning});const done=view();
-onMsg({type:'error',run,message:'Full native error\n'+('geometry detail '.repeat(60))+'END',retain:true});
+finish(30,{baseline:base,details:'30 qualified parts, was 18; +12 parts (+66.7%)',cap:warning});const done=view();
+onMsg({type:'error',run,message:'Full native error\n'+('geometry detail '.repeat(60))+'END\nWhat to do',retain:true});
 console.log(JSON.stringify([done,view()]));
 """, False)
     assert out[0]["count"] == "30 parts" and out[0]["was"] == "(was 18)"
     assert "+66.7%" in out[0]["details"] and out[0]["roundHidden"]
-    assert "gap ≥ 2 mm" in out[0]["status"] and "Active search" not in out[0]["status"]
+    assert out[0]["status"] == "Done" and "placed in this round: smallest spacing 2 mm, smallest margin 3 mm" in out[0]["details"]
     assert out[0]["warning"].endswith("Second warning, complete.") and "\n" in out[0]["warning"]
     assert "\n" in out[1]["status"] and "END" in out[1]["status"] and out[1]["haveResult"]
+    assert out[1]["advice"] == "What to do\nThe best layout so far is kept."
+    assert out[0]["statusTitle"].startswith("Only the parts placed in this round")
 
 
 @pytest.mark.parametrize("chinese", [False, True])

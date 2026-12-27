@@ -52,7 +52,7 @@ onMsg({type:'progress',run,poses:poses(2),last_improved:2.9});advance(2000);
 console.log(JSON.stringify([looking,lastImproved,$('status').textContent]));
 """)
     assert "寻找中" in out[0] and out[1] == .9
-    assert "上次提升 2 秒前" in out[2] and "\n" not in out[2]
+    assert "上次提升 刚刚" in out[2] and "\n" not in out[2]
 
 
 def test_duration_edit_preserves_result_and_continue_excludes_pause():
@@ -66,7 +66,7 @@ preview({limit:7,elapsed:2,last_improved:.5,poses:poses(2),improved:true});advan
 console.log(JSON.stringify([label,edit,asked.params.time_limit,$('status').textContent,$('roundTime').textContent]));
 """)
     assert out[:3] == ["继续优化", [True, False, 0], 7]
-    assert out[3:] == ["上次提升 2 秒前", "1/7 秒"]
+    assert out[3:] == ["上次提升 刚刚", "1/7 秒"]
 
 
 def test_old_results_and_old_copy_timers_cannot_affect_new_run():

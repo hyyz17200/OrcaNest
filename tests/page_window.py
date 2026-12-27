@@ -31,7 +31,7 @@ const visibleLogs=[],originalLog=addLog;
 addLog=line=>{visibleLogs.push(line);originalLog(line)};
 const state=()=>({run,busy,haveResult,reduced,continuable,count:$('count').textContent,title:$('count').title,
   was:$('was').textContent,wasClass:$('was').className,round:$('roundTime').textContent,roundHidden:$('roundTime').hidden,
-  status:$('status').textContent,statusTitle:$('status').title,warning:$('resultWarning').textContent,
+  status:$('status').textContent,advice:$('advice').textContent,statusTitle:$('status').title,warning:$('resultWarning').textContent,
   poseWarning:$('poseWarning').hidden?'':$('poseWarning').textContent,poseTitle:$('poseWarning').title,
   apply:{hidden:$('apply').hidden,disabled:$('apply').disabled,primary:$('apply').classList.contains('primary')},
   applySlice:{hidden:$('applySlice').hidden,disabled:$('applySlice').disabled,primary:$('applySlice').classList.contains('primary')},

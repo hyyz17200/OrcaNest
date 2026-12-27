@@ -329,7 +329,7 @@ def test_directions_that_do_not_fit_are_left_out(orca):
     result = _wait(win, "result")
     # Turned by 90 degrees on the plate, so 90 and 270 lie along the bed.
     assert session.result.job.footprints[0].angles == (90, 270) and result["count"] == 1
-    assert "0° 后连同支撑放不进热床" in result["cap"] and "180°" in result["cap"]
+    assert "0° 后连同支撑放不进热床" in result["hints"] and "180°" in result["hints"] and result["cap"] == ""
     start(cap, win, **request(hold=True, margin=1))
     assert win.posted[-1]["message"] == "「square」连同支撑放不进热床"
     close(cap, win)

@@ -6,7 +6,7 @@ results are reported through ``post(dict)`` messages.
 
 from __future__ import annotations
 
-from .i18n import count_text, tr
+from .i18n import count_text, object_text, tr
 
 from math import gcd
 import os
@@ -115,6 +115,7 @@ class Session:
         self._inspecting = False
         self._next_inspection = None
         self.notes = []         # shown below the result
+        self.hints = []         # only in the tooltip and the log
         self.elapsed = 0.0      # active search time only, across continuations
         self.last_improved = 0.0
         self.best_count = 0
@@ -299,7 +300,7 @@ class Session:
                    "warnings": pipeline.project_warnings(self.project)})
         text = tr("Current plate", "当前盘")
         if last is not None:
-            self.result, self.request, self.notes = last.result, last.request, last.notes
+            self.result, self.request, self.notes, self.hints = last.result, last.request, last.notes, last.hints
             self._candidate = self.result
             for key in ("elapsed", "last_improved", "best_count", "found_better", "baseline", "search", "attempted"):
                 setattr(self, key, getattr(last, key))
@@ -435,17 +436,22 @@ class Session:
         self._timings.counts["support_slices"] = copy.slices
 
     def _clipped(self, angles, outlines, keep) -> list[str]:
-        notes = []
-        for pose, outline in outlines.items():
-            if outline.clipped:
-                name = self.project.objects[pose.oid].name
-                if pose.item == 0 and pose.angle in angles.get(pose.oid, ()):
-                    notes.append(tr(f"{name} · Turned by {pose.angle}° it does not fit on the bed with its support, so this rotation is not used.",
-                                    f"「{name}」转 {pose.angle}° 后连同支撑放不进热床，未使用这个方向"))
-                if pose.angle == 0 and (keep or pose.oid not in angles):
-                    notes.append(tr(f"{name} · Its support reaches the edge of the bed. Check it after slicing.",
-                                    f"「{name}」的支撑碰到了热床边缘，请在切片后核对"))
-        return list(dict.fromkeys(notes))
+        """Parts to look at, because their support reaches the edge of the bed."""
+        return list(dict.fromkeys(
+            tr(f"{name} · Its support reaches the edge of the bed. Check it after slicing.",
+               f"「{name}」的支撑碰到了热床边缘，请在切片后核对")
+            for pose, outline in outlines.items()
+            if outline.clipped and pose.angle == 0 and (keep or pose.oid not in angles)
+            for name in [self.project.objects[pose.oid].name]))
+
+    def _unused(self, angles, outlines) -> list[str]:
+        """Rotations left out. Nothing for the user to do."""
+        return list(dict.fromkeys(
+            tr(f"{name} · Turned by {pose.angle}° it does not fit on the bed with its support, so this rotation is not used.",
+               f"「{name}」转 {pose.angle}° 后连同支撑放不进热床，未使用这个方向")
+            for pose, outline in outlines.items()
+            if outline.clipped and pose.item == 0 and pose.angle in angles.get(pose.oid, ())
+            for name in [self.project.objects[pose.oid].name]))
 
     def _run(self, recipe, params: NestParams, avoid_tower: bool, extras: dict[str, float], angles: dict, keys: dict,
              keep: bool, folder=None):
@@ -463,9 +469,9 @@ class Session:
         outlines = {pose: self.outlines[key] for pose, key in keys.items()}
         while len(self.outlines) > 1000:
             self.outlines.pop(next(iter(self.outlines)))
-        self.notes = self._clipped(angles, outlines, keep)
+        self.notes, self.hints = self._clipped(angles, outlines, keep), self._unused(angles, outlines)
         if params.margin > (chosen := parse_params(self.request[1]).margin):
-            self.notes.append(tr(f"Margin {params.margin:g} mm instead of {chosen:g} mm, to keep the skirt on the bed.",
+            self.hints.append(tr(f"Margin {params.margin:g} mm instead of {chosen:g} mm, to keep the skirt on the bed.",
                                  f"边距按 {params.margin:g} mm 计算，否则裙边会超出热床"))
         job = pipeline.prepare(self.project, recipe, avoid_prime_tower=avoid_tower, projections=self.projections,
                                clearances=extras, angles=angles, outlines=outlines, keep=keep)
@@ -525,7 +531,8 @@ class Session:
         if job.bed.shape != job.bed.plate:
             x0, y0, x1, y1 = job.bed.shape.bounds
             log(tr(f"Nozzle reach · X {x0:g} to {x1:g}, Y {y0:g} to {y1:g} mm", f"喷嘴可达范围 · X {x0:g}–{x1:g}，Y {y0:g}–{y1:g} mm"), detail=True)
-        for note in self.notes:
+        changes = outcome.pose_changes(self.project, recipe, keep)
+        for note in filter(None, (*pipeline.project_warnings(self.project), outcome.pose_text(changes), *self.notes, *self.hints)):
             log(note, warning=True)
         log(f"OrcaNest {__version__} · " + tr(f"Per set {' + '.join(map(str, job.quantities))} · Longest search {params.time_limit:g} s",
                                                f"每套 {' + '.join(map(str, job.quantities))} · 最长用时 {params.time_limit:g} 秒"), detail=True)
@@ -557,7 +564,7 @@ class Session:
         self._post_result(res)
         status = tr("Stopped", "已停止") if cancel.is_set() else tr("Done", "已完成")
         quantity = self._amount(res)
-        for note in filter(None, (self._nozzle_note(res), self._cap_note(res))):
+        for note in filter(None, (*outcome.warnings(res), self._nozzle_note(res), self._cap_note(res))):
             self._emit({"type": "log", "line": note})
         if not res.count:
             quantity = tr("No additions", "未找到新增布局") if job.kept else tr("No usable layout", "未找到可用布局")
@@ -610,13 +617,13 @@ class Session:
 
     @staticmethod
     def _amount(res) -> str:
-        quantity = (tr(f"{res.count} layout objects", f"{res.count} 个排版对象")
+        quantity = (object_text(res.count)
                     if res.baseline and res.baseline.objects else count_text(res.count))
         if sum(res.job.quantities) > 1:
             quantity = count_text(res.sets, sets=True) + tr(" · ", "，共 ") + quantity
         if kept := res.job.kept:
-            units = tr(" layout objects", " 个排版对象") if res.baseline and res.baseline.kept_objects else tr(" parts", " 件")
-            quantity = tr(f"{kept}{units} kept + {quantity} added", f"保留 {kept}{units} + 新增 {quantity}")
+            before = object_text(kept) if res.baseline and res.baseline.kept_objects else count_text(kept)
+            quantity = tr(f"{before} kept + {quantity} added", f"保留 {before} + 新增 {quantity}")
         return quantity
 
     @staticmethod
@@ -651,11 +658,11 @@ class Session:
                    "elapsed": round(res.elapsed, 1), "valid": r.ok,
                    "baseline": res.baseline.message() if res.baseline else None,
                    "comparison": outcome.comparison(res),
-                   "details": outcome.details(res), "warning": outcome.warning(res),
-                   "safety_warning": outcome.warning(res, include_reduction=False),
+                   "details": outcome.details(res),
                    "reduction": outcome.reduction(res), "stopped": self._cancel.is_set(),
                    "last_improved": self.last_improved, "improved": self.found_better,
-                   "cap": "\n".join(filter(None, [*self.notes, self._nozzle_note(res), self._cap_note(res)])),
+                   "cap": "\n".join(filter(None, [*self.notes, self._nozzle_note(res)])),
+                   "hints": "\n".join(filter(None, [*self.hints, self._cap_note(res)])),
                    "min_gap": None if r.min_gap == float("inf") else round(r.min_gap, 3),
                    "min_edge": None if r.min_edge == float("inf") else round(r.min_edge, 3),
                    "poses": self._poses(res.placements)})

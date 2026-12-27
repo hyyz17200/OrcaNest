@@ -73,8 +73,8 @@ console.log(JSON.stringify([on,ticks()]));
 
 
 @pytest.mark.parametrize("chinese, texts", [
-    (True, ["新增 8 件", "新增 2 套", "未找到新增布局", "2 件"]),
-    (False, ["Added 8 parts", "Added 2 sets", "No additions found", "2 parts"]),
+    (True, ["新增 8 件", "新增 2 套", "未找到新增", "2 件"]),
+    (False, ["Added 8 parts", "Added 2 sets", "No additions", "2 parts"]),
 ])
 def test_count_tells_kept_from_added(chinese, texts):
     out = run("""
@@ -86,7 +86,7 @@ $('keep').click(); rows[0].check.click();
 out.push(result(['a'],Array(8).fill(pose(0)),24),rows.map(r=>r.total.textContent),$('apply').hidden);
 rows[1].check.click(); rows[1].qty.value=2; $('copies').children=[];
 out.push(result(['a','b'],[0,0,1,1,1,1].map(pose),24),rows.map(r=>r.total.textContent));
-result(['a','b'],[],24); out.push($('status').textContent,$('apply').hidden);
+result(['a','b'],[],24); out.push($('count').textContent,$('apply').hidden);
 $('keep').click(); rows[1].check.click(); rows[0].qty.value=1;
 out.push(result(['a'],[pose(0),pose(0)],0),rows.map(r=>r.total.textContent));
 console.log(JSON.stringify(out));

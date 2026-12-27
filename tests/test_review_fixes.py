@@ -1,4 +1,5 @@
 """F01-F07 regressions exercise clicks and the actual page/plugin message chain."""
+import re
 import threading
 import time
 
@@ -101,7 +102,7 @@ def test_failed_continue_keeps_rechecked_best_on_real_page(plugin_mod, monkeypat
         page.action("$('start').click()")
         page.settle()
         assert page.state["haveResult"] and not page.state["apply"]["hidden"]
-        assert "已保留合格最佳" in page.state["status"]
+        assert "已保留目前最好的布局" in page.state["advice"]
         assert page.session.result.count == (7 if improve_first else 5)
         page.action("$('apply').click()")
         assert not page.win.open
@@ -158,10 +159,10 @@ def test_reduction_buttons_are_neutral_and_enter_cannot_apply(plugin_mod, monkey
         assert "减件对象" in page.state["title"] and "square" in page.state["title"]
         assert page.state["reduced"]
         assert not page.state["apply"]["primary"] and not page.state["applySlice"]["primary"]
-        for target in ("margin", "apply", "applySlice"):
+        for target in ("margin", "more", "spacing", "start", "apply", "applySlice"):
             page.action("globalThis.enterPrevented=false;listeners.keydown({key:'Enter',target:$('"+target+"'),"
                         "preventDefault(){globalThis.enterPrevented=true},stopImmediatePropagation(){}})")
-            assert page.state["enterPrevented"] and page.win.open and len(reg["items"]) == 9
+            assert page.state["enterPrevented"] == target.startswith("apply") and page.win.open and len(reg["items"]) == 9
         page.action("$('applySlice').click()" if slice_after else "$('apply').click()")
         assert not page.win.open
     assert len(reg["items"]) == 8
@@ -224,7 +225,7 @@ def test_selected_nine_are_kept_despite_three_fixed_conflicts(monkeypatch, per_s
     assert result.baseline.valid and not result.baseline.fixed_valid and result.baseline.fixed_issues == 3
     assert result.count == 9 and result.source == "current" and result.report.ok
     assert result.placements == [Placement(0, x, y) for x, y in moving]
-    assert "(3)" in outcome.warning(result)
+    assert outcome.warnings(result) == [result.baseline.message()["notice"]] == ["3 conflicts among parts that stay. Please check."]
     all_selected = pipeline.run(pipeline.prepare(plate, {"a": 9, "fixed": 17}), params)
     assert not all_selected.baseline.valid and all_selected.count == 0
 
@@ -338,7 +339,8 @@ def test_reduced_kit_shows_sets_and_total_with_neutral_apply_buttons(plugin_mod,
         assert page.state["count"] == ("1 套" if language == "zh_CN" else "1 set")
         assert page.state["was"] == ("（原 2 套）" if language == "zh_CN" else "(was 2)")
         assert ("比原来少 1 套/3 件" if language == "zh_CN" else "1 set/3 parts fewer") in page.state["title"]
-        assert "clip -2" in page.state["title"] and "square -1" in page.state["title"]
+        assert all(re.search(name + "[:：] ?" + change, page.state["title"] + page.state["warning"])
+                   for name, change in (("clip", "4 → 2"), ("square", "2 → 1")))
         assert not page.state["apply"]["primary"] and not page.state["applySlice"]["primary"]
         assert "\n" not in page.state["count"] + page.state["status"]
 
