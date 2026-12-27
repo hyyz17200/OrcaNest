@@ -460,6 +460,9 @@ class Session:
             self.post({**payload, "run": client_run} if client_run is not None else payload)
         updates = self._updates = Updates(emit)
         timing, cancel = self._timings, self._cancel
+        emit({"type": "log", "line": f"OrcaNest {__version__} · " + tr(
+            f"{'Continuing' if self.elapsed else 'Search started'} · up to {params.time_limit:g} s",
+            f"{'继续搜索' if self.elapsed else '开始搜索'} · 本轮最多 {params.time_limit:g} 秒")})
         prepare_start = time.perf_counter()
         self._phase("prepare")
         if folder is not None:
@@ -511,15 +514,13 @@ class Session:
                 updates.queue({"type": "progress", "poses": self._poses(placements),
                                "elapsed": now, "last_improved": self.last_improved, "improved": self.found_better})
 
+        repeats = userlog.Repeats()
+
         def log(line, *, detail=False, warning=False):
             logging.getLogger("orcanest.solver").debug("%s", line)
-            text = None if detail else line if warning else userlog.visible(line)
+            text = None if detail else line if warning else userlog.visible(line) if repeats.first(line) else None
             if text is not None:
                 updates.queue({"type": "log", "line": text})
-
-        self._emit({"type": "log", "line": tr(
-            f"{'Continuing' if elapsed else 'Search started'} · up to {params.time_limit:g} s",
-            f"{'继续搜索' if elapsed else '开始搜索'} · 本轮最多 {params.time_limit:g} 秒")})
 
         if (left := self.project.shrinkage[0]) != 100:
             log(tr(f"Shrinkage {left:g}% · Outlines have the size that Orca prints", f"收缩率 {left:g}% · 轮廓已按 Orca 放大后的打印尺寸计算"), detail=True)
@@ -541,10 +542,14 @@ class Session:
                 label = self.project.objects[oid].name
                 fixed = "" if oid in recipe else tr(" (fixed)", "（固定）")
                 log(tr(f"Extra clearance · {label}{fixed} +{value:g} mm", f"单侧预留 · {label}{fixed} +{value:g} mm"), detail=True)
-        res = pipeline.run(job, params, cancel=cancel, on_layout=progress, on_log=log,
-                           incumbent=incumbent, search=self.search,
-                           baseline=self.baseline, timings=timing, on_ready=ready, wait_for_solver=True,
-                           on_phase=self._phase)
+        try:
+            res = pipeline.run(job, params, cancel=cancel, on_layout=progress, on_log=log,
+                               incumbent=incumbent, search=self.search,
+                               baseline=self.baseline, timings=timing, on_ready=ready, wait_for_solver=True,
+                               on_phase=self._phase)
+        finally:
+            for line in repeats.summary():
+                updates.queue({"type": "log", "line": line})
         self._clock_state = None
         self.search = res.search
         self.elapsed = elapsed + res.solve_elapsed
@@ -564,6 +569,9 @@ class Session:
         self._post_result(res)
         status = tr("Stopped", "已停止") if cancel.is_set() else tr("Done", "已完成")
         quantity = self._amount(res)
+        if res.solver_count and not res.count:
+            self._emit({"type": "log", "line": tr("Layouts were found, but none of them passed the exact check.",
+                                                  "找到过布局，但都没有通过精确校验")})
         for note in filter(None, (*outcome.warnings(res), self._nozzle_note(res), self._cap_note(res))):
             self._emit({"type": "log", "line": note})
         if not res.count:

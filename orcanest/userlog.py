@@ -13,9 +13,34 @@ _DETAILS = (
 )
 
 
+def _message(line: str) -> str:
+    return re.sub(r"^\s*\d+(?:\.\d+)?s ", "", line, count=1)
+
+
+class Repeats:
+    """The solver can give the same warning again and again. Show it once, and in the end how often it came."""
+
+    def __init__(self):
+        self.seen = {}
+
+    def first(self, line: str) -> bool:
+        message = _message(line)
+        if not message.startswith(("solver error: ", "instance error: ", "preview error: ")):
+            return True
+        # Coordinates and other numbers differ from one time to the next.
+        entry = self.seen.setdefault(re.sub(r"-?\d+(?:\.\d+)?(?:e[+-]?\d+)?", "#", message), [visible(line), 0])
+        entry[1] += 1
+        return entry[1] == 1
+
+    def summary(self) -> list[str]:
+        short = lambda text: text if len(text) <= 80 else text[:80] + "…"
+        return [tr(f"Came {n} times: ", f"共出现 {n} 次：") + short(text.splitlines()[0])
+                for text, n in self.seen.values() if n > 1]
+
+
 def visible(line: str) -> str | None:
     """Filter only known technical traces; preserve every unknown warning in full."""
-    message = re.sub(r"^\s*\d+(?:\.\d+)?s ", "", line, count=1)
+    message = _message(line)
     errors = {
         "solver error: ": tr("Solver warning: ", "求解器警告："),
         "instance error: ": tr("Geometry warning: ", "几何警告："),

@@ -96,7 +96,7 @@ Good to know:
 
 Each finished round adds one localized timing summary, with preparation, support extraction when needed, solving and exact checks. Detailed measurements stay in the local `orcanest.timing` debug logger and the session's last 20 debug records: native project reads, export, preparation, support cache hits and slices, solver setup, solving, first and best qualified-result milestones, validation, preview generation, finalization and application when those stages ran. The page also keeps its drawing counters in `debugTimings`. No timing file is written automatically.
 
-The window log contains key stages, the final qualified count and complete warnings or errors. It does not append each candidate, strategy attempt, support area or technical coordinate. Those original traces remain in the result's `log` and the local `orcanest.solver` debug logger. Counts and the clock already show live progress; normal completion adds only one combined result/timing summary. Neither log filtering nor display batching skips candidate checks.
+**Log** shows few lines for each round: first the version of OrcaNest and the longest search, then notes and warnings, errors in full, and at the end the result with the times. Everything that the window warns about is in there as well. A warning that the solver repeats appears once, followed by how often it came. If layouts were found but none passed the exact check, one line says so. Single attempts, support areas and coordinates are not shown and not kept in a file; the command line prints the attempts with `-v`. No check is left out.
 
 After slicing, the status changes to preparation, waiting for an earlier round to finish, or final checks as those stages actually begin. Each stage shows its own elapsed seconds, refreshed once per second. Waiting does not count as active search time; a measured wait of at least 0.1 seconds joins the same round summary instead of adding another log line.
 
@@ -127,7 +127,7 @@ If you entered extra room for a part with supports while **Keep clear of support
 
 ### Filament shrinkage
 
-If the filament has a shrinkage value such as 99.5%, Orca enlarges the parts before printing. OrcaNest works with the enlarged size and says so in the log. If the filaments on a plate have different values, Orca does not compensate, and OrcaNest uses the original size as well.
+If the filament has a shrinkage value such as 99.5%, Orca enlarges the parts before printing. OrcaNest works with the enlarged size. If the filaments on a plate have different values, Orca does not compensate, and OrcaNest uses the original size as well.
 
 ### Printers with two nozzles
 
@@ -151,7 +151,7 @@ Parts are centred on the middle of the bed, which both nozzles reach. Only a ver
 
 OrcaNest works out the ratio once, when the window opens. After that, your own changes count. If the numbers on the plate do not form a useful ratio, click **One of each** to start over.
 
-**Log**, below **Advanced**, shows the search and the checks as they happen. It keeps the last 300 lines and is cleared when the next search starts.
+**Log**, below **Advanced**, shows the main steps, warnings and errors of the search. **Optimize** clears it, **Continue** adds to it.
 
 ## Command line (one kind of part only)
 

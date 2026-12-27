@@ -408,3 +408,15 @@ def test_slice_completion_switches_to_timed_prepare_and_wait_without_extra_timin
         summaries = [line for line in lines if "耗时 ·" in line]
         assert len(summaries) == 1 and "等待" in summaries[0]
         assert page.session.debug_runs[-1]["seconds"]["wait"] >= .1
+
+
+def test_the_log_starts_with_the_version_also_with_supports(orca, monkeypatch):
+    from orcanest import __version__
+    pkg, reg = orca
+    short_search(monkeypatch)
+    with PageWindow(pkg, reg) as page:
+        page.action("$('start').click()")
+        page.settle()
+        assert page.state["haveResult"]
+        lines = [line for entry in page.state["logs"] for line in entry.splitlines()]
+        assert lines[0].startswith(f"OrcaNest {__version__} · 开始搜索") and lines[1] == "正在准备支撑轮廓…"

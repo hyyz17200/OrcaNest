@@ -188,3 +188,89 @@ def test_model_names_in_actionable_notes_cannot_be_filtered_as_search_details(pl
         page.settle()
         assert any(note in m["line"] for m in page.win.posted if m["type"] == "log")
         assert note in page.state["warning"]
+
+
+def _log(page):
+    return [line for m in page.win.posted if m["type"] == "log" for line in m["line"].splitlines()]
+
+
+def _search(monkeypatch, search):
+    from orcanest.nesting import Nester
+    monkeypatch.setattr(Nester, "_prefer_improvement", lambda self: None)
+    monkeypatch.setattr(Nester, "_search", search)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_a_repeated_solver_warning_appears_once_with_its_count(plugin_mod, monkeypatch, fails):
+    def search(solver):
+        for i in range(30):
+            solver._note(f"solver error: TopologyException at {i}.5 {-i}e-05\nnative detail")
+        solver._note("instance error: another one")
+        if fails:
+            raise RuntimeError("controlled failure")
+    _search(monkeypatch, search)
+    with PageWindow(*plugin_mod) as page:
+        for _ in range(2):      # each search counts on its own
+            page.win.posted.clear()
+            page.index = 0
+            page.action("$('start').click()")
+            page.settle()
+            log = _log(page)
+            assert sum("求解器警告：TopologyException" in line for line in log) == 2
+            assert log.count("native detail") == 1 and log.count("几何警告：another one") == 1
+            assert sum(line.startswith("共出现 30 次：求解器警告") for line in log) == 1
+            assert not any("共出现 1 次" in line for line in log)
+            assert sum("controlled failure" in line for line in page.state["logs"]) == (_ + 1 if fails else 0)
+
+
+@pytest.mark.parametrize("found", [False, True])
+def test_the_log_says_when_the_exact_check_kept_nothing(plugin_mod, monkeypatch, found):
+    from orcanest.project3mf import Placement
+    pkg, reg = plugin_mod
+    from test_keep import add_copy
+    add_copy(reg, 101, 100, 0)      # on top of the other one, so the plate as it is does not count either
+    _search(monkeypatch, lambda solver: solver._improve([Placement(0, -50, -50)], "outside") if found else None)
+    with PageWindow(pkg, reg) as page:
+        page.action("$('start').click()")
+        page.settle()
+        assert page.session.result.count == 0 and page.state["count"] == "未找到可用布局"
+        assert sum("都没有通过精确校验" in line for line in _log(page)) == found
+
+
+def test_the_first_line_names_the_version_also_before_supports_are_read(plugin_mod, monkeypatch):
+    from orcanest import __version__
+    _search(monkeypatch, lambda solver: None)
+    with PageWindow(*plugin_mod) as page:
+        page.action("$('time_limit').value=7;$('start').click()")
+        page.settle()
+        assert _log(page)[0] == f"OrcaNest {__version__} · 开始搜索 · 本轮最多 7 秒"
+        page.win.posted.clear()
+        page.index = 0
+        page.action("$('start').click()")
+        page.settle()
+        assert _log(page)[0] == f"OrcaNest {__version__} · 继续搜索 · 本轮最多 7 秒"
+
+
+def test_warnings_in_the_window_are_in_the_log_once(plugin_mod, monkeypatch):
+    from orcanest.project3mf import Placement
+    from test_keep import add_copy
+    from test_plugin import add_model
+    pkg, reg = plugin_mod
+    add_copy(reg, 101, 100, 0)
+    add_copy(reg, 30, 200, 0)
+    lifted = reg["instances"][-1].matrix()
+    lifted[2, 3] += 4
+    reg["instances"][-1].matrix = lifted.copy
+    reg["instances"][-1].offset = lambda: lifted[:3, 3]
+    reg["items"][-1]["offset"][2] = float(lifted[2, 3])
+    add_model(pkg, reg, 7, "clip", 8, 8, [(150, 150)])
+    add_model(pkg, reg, 8, "stays", 8, 8, [(200, 200), (201, 200)])
+    _search(monkeypatch, lambda solver: solver._improve([Placement(0, 30, 30), Placement(0, 60, 30, 1)], "test"))
+    with PageWindow(pkg, reg) as page:
+        page.action("rows[2].check.click();$('ones').click();$('start').click()")
+        page.settle()
+        log, shown = _log(page), page.state["warning"].splitlines()
+        assert page.session.result.count == 2 and shown[0].startswith("未勾选的零件有") and "square：3 → 1" in shown
+        assert "square" in page.state["poseWarning"]
+        for text in (shown[0], page.state["poseWarning"], "减件对象：square：3 → 1", "原来的排列不符合现在的设置"):
+            assert log.count(text) == 1, (text, log)
