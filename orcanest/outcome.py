@@ -93,6 +93,32 @@ def verified(job, params, placements):
     return True
 
 
+def fewest_sets(project, recipe):
+    """The least sets that Orca can write back, with the part that asks for them and its copies."""
+    if not hasattr(project, "fewest"):
+        return 0, None, 0
+    return max((-(-copies // q), oid, copies) for oid, q in recipe.items() for copies in [project.fewest(oid)])
+
+
+def fewest_text(project, oid, copies):
+    name = project.objects[oid].name
+    return tr(f"{name} · This plate has to keep at least {copies} copies. Orca only removes copies from the end of its list, and fewer would remove some outside this plate.",
+              f"「{name}」本盘至少要保留 {copies} 件。Orca 只能从列表末尾删除副本，再少就会删到本盘以外的副本。")
+
+
+def unwritable(result):
+    """Why Orca could not write this layout back although it is valid, or nothing."""
+    job = result.job
+    if job.kept or not result.count:
+        return ""
+    sets, oid, copies = fewest_sets(job.project, dict(zip(job.ids, job.quantities)))
+    if result.sets >= sets:
+        return ""
+    return tr("This layout cannot be applied. ", "这个布局不能应用。") + fewest_text(job.project, oid, copies) + tr(
+        "\nSearch longer, reduce the spacing, or first select the copies on this plate in Orca and use Set as An Individual Object.",
+        "\n请延长搜索、减小间距，或先在 Orca 中选中本盘的副本，右键「设置为独立对象」。")
+
+
 def assess(job, params):
     project, baseline = job.project, Baseline(filling=bool(job.kept))
     if project is None:

@@ -359,6 +359,13 @@ class LiveProject(Scene):
         """How many instances a layout may have here. With ``keep`` those on this plate stay and count as well."""
         return 1000 - len(self.rows[oid]["instances"]) + (0 if keep else len(self.objects[oid].items))
 
+    def fewest(self, oid):
+        """How many copies a new layout must have here. Orca removes them from the end of its list, whatever plate they are on."""
+        here = [plate == self.plate.index for _, (plate, _) in sorted(self.rows[oid]["instances"].items())]
+        while here and here[-1]:
+            here.pop()
+        return sum(here)
+
     def check_growth(self, oid):
         """Orca only adds instances to an object if all it has are printable, on every plate, and no cut ties it to others."""
         name, instances = self.objects[oid].name, self.rows[oid]["instances"]
@@ -411,8 +418,8 @@ class LiveProject(Scene):
             raise ValueError(tr(f"Orca allows 1000 instances per object. This plate can hold up to {1000 - len(instances) + len(local)}.", f"Orca 每个模型最多 1000 个实例，本盘最多可排 {1000 - len(instances) + len(local)} 个"))
         # Count changes append/remove at the end. Deleting a middle index in
         # 1d4914fc can corrupt the plate membership of later instances.
-        if any(instances[n][0] != self.plate.index for n in range(total, len(instances))):
-            raise ValueError(tr("Reducing the count would affect other plates. Keep the current count or split these instances into separate objects first.", "缩减数量会影响其他盘的实例。请保留本盘现有数量或先在 Orca 中将本盘实例拆为独立对象。"))
+        if not keep and len(poses) < self.fewest(oid):
+            raise ValueError(tr("Reducing the count would affect other plates. Keep the current count, or first select the copies on this plate in Orca and use Set as An Individual Object.", "缩减数量会影响其他盘的实例。请保留本盘现有数量，或先在 Orca 中选中本盘的副本，右键「设置为独立对象」。"))
         indices = local[:len(poses)] + list(range(len(instances), total))
         return oid, poses, self.plate, indices, total
 

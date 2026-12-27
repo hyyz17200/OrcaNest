@@ -583,8 +583,8 @@ function onMsg(m){
     pending=m;
     return;
   case 'result':
-    endPreview();attempted=continuable=true;haveResult=m.valid && m.count>0;baseline=m.baseline??baseline;draw(m.poses);
-    if(!haveResult)headline(kept?'[[No additions|未找到新增]]':'[[No usable layout|未找到可用布局]]',$('was').textContent);
+    endPreview();attempted=continuable=true;haveResult=m.valid && m.count>0 && !m.blocked;baseline=m.baseline??baseline;draw(m.poses);
+    if(!haveResult && !m.blocked)headline(kept?'[[No additions|未找到新增]]':'[[No usable layout|未找到可用布局]]',$('was').textContent);
     if(m.details)$('count').title=m.details;
     note=m.stopped?'[[Stopped|已停止]]':'[[Done|已完成]]';
     noteTitle=[m.min_gap==null?'':'[[smallest spacing |最小间距 ]]'+m.min_gap+' mm',m.min_edge==null?'':'[[smallest margin |最小边距 ]]'+m.min_edge+' mm'].filter(Boolean).join('[[, |，]]');

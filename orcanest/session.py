@@ -141,8 +141,11 @@ class Session:
 
     @property
     def can_apply(self):
-        return bool(self.request and self.result and self.result.count and self.result.report.ok
-                    and self.result.job.project is self.project)
+        return bool(self.request and self._usable(self.result) and self.result.job.project is self.project)
+
+    @staticmethod
+    def _usable(res):
+        return bool(res and res.count and res.report.ok and not outcome.unwritable(res))
 
     def bind_restored(self, run, recipe, params):
         """Bind the new page's counter only to this window's restored request."""
@@ -253,7 +256,7 @@ class Session:
         """The page dropped the shown result because an input changed."""
         if not self.busy:
             self._restoring = False
-            if self.result and self.result.report.ok and self.result.count:
+            if self._usable(self.result):
                 self._candidate = self.result
             self.result = self.request = None
             self.baseline = None
@@ -274,7 +277,7 @@ class Session:
         if last is not None:
             # Closing a window mid-search cancels it. Let it validate its best layout.
             last.join(10)
-            if last.busy or not (last.request and last.result and last.result.report.ok and last.result.sets):
+            if last.busy or not last.can_apply:
                 last = None
         objects = [dict(o, eligible=o["id"] in self.project.targets)
                    for o in pipeline.list_objects(self.project)]
@@ -366,6 +369,8 @@ class Session:
         limit = min(self.project.capacity(oid, keep) // q for oid, q in recipe.items())
         if not limit:
             raise ValueError(tr("Orca allows up to 1000 instances per object.", "实例数量超出 Orca 每个模型 1000 个的上限"))
+        if not keep:
+            self._check_fewest(recipe, limit, p.max_count)
         # Support is generated anew for every rotation. Quarter turns cover most needs.
         step = 360 if params.get("hold") is True else p.rotation_step
         turns = {180: (0, 180), 360: (0,)}.get(step, (0, 90, 180, 270))
@@ -376,7 +381,7 @@ class Session:
                   for i, item in enumerate(self.project.objects[oid].items) if item.printable]
         keys = {pose: self.project.outline_key(pose) for pose in poses} if avoid_supports else {}
         continuing = self.matches(recipe, params)
-        self._fallback = self.result if self.result and self.result.report.ok and self.result.count else self._candidate
+        self._fallback = self.result if self._usable(self.result) else self._candidate
         if not continuing:
             self.result = None
             self.elapsed = self.last_improved = 0.0
@@ -405,6 +410,21 @@ class Session:
             # meanwhile. Let the page say so before it asks for the copy.
             self.waiting = work
             self._emit({"type": "copy"})
+
+    def _check_fewest(self, recipe, possible, wanted):
+        """Refuse a search whose every result Orca could not write back."""
+        sets, oid, copies = outcome.fewest_sets(self.project, recipe)
+        if min(possible, wanted) >= sets:
+            return
+        kit = sum(recipe.values()) > 1
+        if possible >= sets:
+            advice = tr(f"Raise the limit to at least {count_text(sets, sets=True) if kit else sets}, or first",
+                        f"请把上限提高到至少 {count_text(sets, sets=kit)}，或先")
+        else:
+            advice = tr(f"Orca's limit of 1000 instances per object only leaves room for {count_text(possible, sets=True)}. First",
+                        f"受 Orca 每个模型 1000 个实例的限制，最多只能排 {possible} 套。请先")
+        raise ValueError(outcome.fewest_text(self.project, oid, copies) + "\n" + advice + tr(
+            " select the copies on this plate in Orca and use Set as An Individual Object.", "在 Orca 中选中本盘的副本，右键「设置为独立对象」。"))
 
     def copied(self, storage: str, export: Callable[[str], None]):
         """Go on with the search that waits for a project copy. Call on the UI thread."""
@@ -563,7 +583,7 @@ class Session:
             res.history = history
         res.elapsed = self.elapsed
         self.result = res
-        if res.report.ok and res.count:
+        if self._usable(res):
             self._candidate = res
         updates.close()
         self._post_result(res)
@@ -572,7 +592,7 @@ class Session:
         if res.solver_count and not res.count:
             self._emit({"type": "log", "line": tr("Layouts were found, but none of them passed the exact check.",
                                                   "找到过布局，但都没有通过精确校验")})
-        for note in filter(None, (*outcome.warnings(res), self._nozzle_note(res), self._cap_note(res))):
+        for note in filter(None, (outcome.unwritable(res), *outcome.warnings(res), self._nozzle_note(res), self._cap_note(res))):
             self._emit({"type": "log", "line": note})
         if not res.count:
             quantity = tr("No additions", "未找到新增布局") if job.kept else tr("No usable layout", "未找到可用布局")
@@ -661,15 +681,15 @@ class Session:
                     "turned": [bool(fp.outlines) for fp in job.footprints]})
 
     def _post_result(self, res):
-        r = res.report
+        r, blocked = res.report, outcome.unwritable(res)
         self._emit({"type": "result", "count": res.count, "sets": res.sets, "solver_count": res.solver_count,
-                   "elapsed": round(res.elapsed, 1), "valid": r.ok,
+                   "elapsed": round(res.elapsed, 1), "valid": r.ok, "blocked": bool(blocked),
                    "baseline": res.baseline.message() if res.baseline else None,
                    "comparison": outcome.comparison(res),
                    "details": outcome.details(res),
                    "reduction": outcome.reduction(res), "stopped": self._cancel.is_set(),
                    "last_improved": self.last_improved, "improved": self.found_better,
-                   "cap": "\n".join(filter(None, [*self.notes, self._nozzle_note(res)])),
+                   "cap": "\n".join(filter(None, [blocked, *self.notes, self._nozzle_note(res)])),
                    "hints": "\n".join(filter(None, [*self.hints, self._cap_note(res)])),
                    "min_gap": None if r.min_gap == float("inf") else round(r.min_gap, 3),
                    "min_edge": None if r.min_edge == float("inf") else round(r.min_edge, 3),

@@ -18,6 +18,7 @@ Based on local 0.9.0, commit `aecdb4b374e7f16b66829b0ea964e3bda2a7d774`.
 - Count, state and errors always stay in view. The settings above scroll first, only long details scroll themselves, and the advice at the end of an error stays below it. Warning colours follow the text colour and are readable on dark and light.
 - Log is a section of its own below Advanced. OrcaNest remembers whether each of the two is open.
 - An Apply that does not match the state of the window is still refused, but now says so.
+- Orca removes copies only from the end of an object's list, so later copies outside this plate set a least count for it. A limit below that is refused before any slicing or search. A result below it stays visible with the reason, but is not offered for Apply, restored or used as a starting point.
 - After support slicing, preparation, waiting and final checks show their actual stage and seconds at one-second intervals. Waiting is excluded from active search time and, when measured, included in the existing single round summary.
 
 No disk support cache, GPU work, angle racing or deferred-batch features were added. Build locally with `python -m pip wheel . --no-deps -w dist`, then verify the wheel with `python tools/check_wheel.py dist/orcanest-0.10.0-py3-none-any.whl`. The checker uses the Python 3.12 development environment and runs an isolated wheel import and solver smoke test without installing it.

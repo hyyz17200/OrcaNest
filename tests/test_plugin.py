@@ -658,14 +658,17 @@ def test_only_local_instances_are_moved(plugin_mod):
 
 
 def test_shrink_never_deletes_another_plates_instance(plugin_mod):
+    """The last check before writing, whatever the window has let through."""
     reg = plugin_mod[1]
-    for _ in range(12):
+    for _ in range(11):
         add_sibling(reg, 0)
     add_sibling(reg, 1)
     cap, win, reg = solved(plugin_mod)
-    win.kw["on_message"]({"type": "apply", "recipe": {"42": 1}, "params": {"max_count": 12, "time_limit": 2}})
-    assert "其他盘" in _wait(win, "error")["message"]
-    assert len(reg["items"]) == 14
+    session = cap.active.session
+    session.result.placements.pop()
+    with pytest.raises(ValueError, match="其他盘"):
+        session.project.plan(sys.modules["orca"].host, session.result)
+    assert len(reg["items"]) == 13
     win.close()
     wait_closed(cap)
 
@@ -1249,10 +1252,13 @@ def test_last_object_blocks_all_writes(plugin_mod):
     cap, win, reg = opened(plugin_mod)
     session = cap.active.session
     session.join()
-    request = dict(recipe={"7": 1, "42": 1}, params={"max_count": 2, "time_limit": 2})
+    request = dict(recipe={"7": 1, "42": 1}, params={"max_count": 3, "time_limit": 2})
     win.kw["on_message"](dict(type="start", **request))
     session.join()
-    assert _wait(win, "result")["sets"] == 2
+    assert _wait(win, "result")["sets"] == 3
+    # The window never offers a layout with too few clips, so take one set away behind its back.
+    for part in 0, 1:
+        session.result.placements.remove(next(p for p in session.result.placements if p.part == part))
     win.kw["on_message"](dict(type="apply", **request))
     assert "其他盘" in _wait(win, "error")["message"]
     assert win.open and not any(a in ("object_set_instances", "object_transform") for a, _ in reg["calls"])
