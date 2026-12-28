@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 from shapely.errors import GEOSException
-from shapely.geometry import Polygon
+from shapely.geometry import LineString, Polygon, box
 
 from orcanest import geometry as geo
 from conftest import FIXTURES, prism, star_points
@@ -38,10 +38,15 @@ def test_footprint_covers_every_triangle(name):
     """GEOS 3.14.1 leaves out a piece of these random meshes, without an error."""
     with np.load(os.path.join(FIXTURES, name + ".npz")) as mesh:
         v, t = mesh["vertices"], mesh["triangles"]
-    whole = geo.shapely.union_all(geo.shapely.polygons(v[t][:, :, :2]), grid_size=1e-6)
     footprint = geo.mesh_footprint(v, t)
-    assert whole.difference(footprint.buffer(1e-3)).area < 1e-3
-    assert footprint.difference(whole.buffer(1e-2)).area < 1e-3
+    # No union here, because the outline itself comes from one: every triangle on its own, then points all over.
+    triangles = geo.shapely.polygons(v[t][:, :, :2])
+    assert geo.shapely.area(geo.shapely.difference(triangles, footprint.buffer(1e-3))).max() < 1e-6
+    x0, y0, x1, y1 = footprint.bounds
+    points = geo.shapely.points(np.random.default_rng(0).uniform((x0, y0), (x1, y1), (5000, 2)))
+    points = points[geo.shapely.covers(footprint.buffer(-1e-2), points)]
+    assert len(points) > 1000
+    assert len(np.unique(geo.shapely.STRtree(triangles).query(points, predicate="intersects")[0])) == len(points)
 
 
 @pytest.mark.parametrize("tile, broken", [(4000, 1), (4, 1), (4, 1000)])
@@ -66,6 +71,80 @@ def test_a_union_that_lacks_a_piece_is_repeated(monkeypatch, tile, broken):
     footprint = geo.mesh_footprint(v, t)
     assert lost and repeated == [1e-6] * len(lost)
     assert footprint.symmetric_difference(right).area < 1e-3
+
+
+def _crossed(whole):
+    x0, y0, x1, y1 = whole.bounds
+    return Polygon([(x0, y0), (x1, y1), (x1, y0), (x0, y1)])
+
+
+BROKEN = {
+    "piece missing": lambda whole: whole.difference(box(*whole.bounds[:2], whole.centroid.x, whole.bounds[3])),
+    "empty": lambda whole: Polygon(),
+    "crossed": _crossed,
+    "line": lambda whole: LineString(whole.envelope.exterior.coords),
+    "covered twice": lambda whole: geo.MultiPolygon(geo.polygons(whole) * 2),       # invalid, but nothing is missing
+}
+
+
+@pytest.mark.parametrize("tile", [4000, 4])
+@pytest.mark.parametrize("grids", [(1e-6,), (1e-6, 1e-5)])
+@pytest.mark.parametrize("fault", BROKEN)
+def test_a_broken_repeat_is_noticed(monkeypatch, fault, grids, tile):
+    """In the only union or in one of the tiles. The next grid makes up for it, or there is no outline at all."""
+    v, t = prism(star_points())
+    right = geo.mesh_footprint(v, t)
+    union, asked, tried = geo.shapely.union_all, [], []
+
+    def project(polys, grid_size=None):
+        asked.append(polys)
+        if polys is not asked[0]:
+            return union(polys, grid_size=grid_size)
+        tried.append(grid_size)
+        if grid_size is None:
+            raise GEOSException("TopologyException: side location conflict")
+        whole = union(polys, grid_size=grid_size)
+        return BROKEN[fault](whole) if grid_size in grids else whole
+
+    monkeypatch.setattr(geo, "_TILE", tile)
+    monkeypatch.setattr(geo.shapely, "union_all", project)
+    if 1e-5 in grids:
+        with pytest.raises(ValueError, match="could not be worked out"):
+            geo.mesh_footprint(v, t)
+    else:
+        assert geo.mesh_footprint(v, t).symmetric_difference(right).area < 1e-3
+    assert tried == [None, 1e-6, 1e-5]
+
+
+@pytest.mark.parametrize("polys", [
+    [box(0, 0, 10, 10), Polygon([(10, 0), (50, 0), (50, 4e-7)])],
+    [box(0, 0, 10, 10), Polygon([(9, 1), (60.1234567, 20.7654321), (60.1234567, 20.76543245)])],
+    [Polygon([(0, 0), (40, 0), (40, 4e-7)]), Polygon([(0, 0), (40, 4e-7), (0, 4e-7)])],     # a tile of nothing else
+])
+def test_slivers_may_vanish_on_the_grid(monkeypatch, polys):
+    """Real parts have them, in walls that are almost upright. They are no reason to refuse a part."""
+    union, tried = geo.shapely.union_all, []
+
+    def project(polys, grid_size=None):
+        tried.append(grid_size)
+        if grid_size is None:
+            raise GEOSException("TopologyException: side location conflict")
+        return union(polys, grid_size=grid_size)
+
+    monkeypatch.setattr(geo.shapely, "union_all", project)
+    whole = geo._union(polys)
+    assert tried == [None, 1e-6]
+    assert not geo.shapely.covers(whole.buffer(1e-4), polys).all()      # or this test shows nothing
+
+
+@pytest.mark.parametrize("grid", [None, 1e-6])
+def test_other_geos_errors_are_passed_on(monkeypatch, grid):
+    def project(polys, grid_size=None):
+        raise GEOSException("IllegalArgumentException: x" if grid_size == grid else "TopologyException: x")
+
+    monkeypatch.setattr(geo.shapely, "union_all", project)
+    with pytest.raises(GEOSException, match="IllegalArgumentException"):
+        geo.mesh_footprint(*prism(star_points()))
 
 
 def test_footprint_of_tilted_mesh_is_projection():

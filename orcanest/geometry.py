@@ -16,6 +16,8 @@ from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polylabel
 
+from .i18n import tr
+
 # Tiny morphological closing radius (mm) that seals float pinholes between
 # projected triangles. Closing only ever grows the shape, so it is safe.
 _CLOSE_EPS = 0.005
@@ -42,20 +44,28 @@ def _tiles(centres: np.ndarray, index: np.ndarray) -> list[np.ndarray]:
 
 
 def _union(polys) -> BaseGeometry:
-    try:
-        whole = shapely.union_all(polys)
-        # GEOS may leave out a piece without an error, and the exact check uses the same outline.
-        # Prepared geometry must not be shared between threads. Every call makes its own.
-        room = whole.buffer(1e-4, quad_segs=1)
-        shapely.prepare(room)
-        if shapely.covers(room, polys).all():
-            return whole
-    except GEOSException as exc:
-        if "TopologyException" not in str(exc):
-            raise
-    # Nearly coincident projected edges can break floating-point noding.
-    # Retry on a 1 nm grid, well below the 0.005 mm closing radius.
-    return shapely.union_all(polys, grid_size=1e-6)
+    # Nearly coincident projected edges can break floating-point noding, and GEOS may also leave out
+    # a piece without an error. The exact check uses the same outline, so nothing later would notice.
+    # Retry on grids well below the 0.005 mm closing radius, and hold every result to the same rule.
+    for grid in (None, 1e-6, 1e-5):
+        try:
+            whole = shapely.union_all(polys, grid_size=grid)
+            if whole.is_valid and _missing(whole, polys) < 1e-4:
+                return whole
+        except GEOSException as exc:
+            if "TopologyException" not in str(exc):
+                raise
+    raise ValueError(tr("The outline of a part could not be worked out. Repair the model in Orca and try again.",
+                        "无法算出零件的轮廓。请先在 Orca 中修复模型，再重试。"))
+
+
+def _missing(whole: BaseGeometry, polys) -> float:
+    """The area (mm2) that a union lacks. Not zero for a good one: tips and slivers narrower than the grid vanish on it."""
+    # Prepared geometry must not be shared between threads. Every call makes its own.
+    room = whole.buffer(1e-4, quad_segs=1)
+    shapely.prepare(room)
+    out = np.asarray(polys, dtype=object)[~shapely.covers(room, polys)]
+    return float(shapely.area(shapely.difference(out, room)).sum())
 
 
 def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
