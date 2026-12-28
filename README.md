@@ -22,10 +22,10 @@ OrcaNest uses the real outline, so concave parts interlock. The closer a part is
 - **Fills the plate with complete kits.** Ask for 1 bracket + 2 clips and you get matching quantities.
 - **Fills the gaps in your own layout.** Keep what is on the plate as it is, and add more parts in the free space.
 - **Keeps clear of real supports.** It slices in the background to get their shape, so a branch on one side only takes space on that side.
-- **Groups small batches in the middle.** Set a limit, and the parts are pulled together in the centre of the bed.
+- **Groups small batches in the middle.** Set a limit, and the parts are pulled together in the centre of the bed. Time left over goes into a larger margin to the edge of the bed.
 - **Knows the limits of your printer.** It keeps clear of the prime tower and of areas that Orca excludes, leaves room for the skirt, and stays where the nozzle can reach.
 - **Checks every layout** against the original geometry before you see it.
-- **Keeps the best layout.** Stop at any time and continue later. If your current arrangement fits the settings, it is only replaced by one with more parts.
+- **Keeps the best layout.** Stop at any time and continue later. If your current arrangement fits the settings, it is only replaced by one with more parts or, once your limit is reached, by one with a margin more than 0.1 mm larger.
 - **Works in your open project.** Apply, slice, or undo the whole layout with one click.
 
 ![The OrcaNest window with a nested kit of brackets and clips. Supports are translucent](docs/images/window.png)
@@ -77,7 +77,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pip wheel . --no-deps -w dist
-.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.10.0-py3-none-any.whl
+.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.11.0-py3-none-any.whl
 ```
 
 `python -m orcanest project.3mf` nests a saved 3MF from the command line.

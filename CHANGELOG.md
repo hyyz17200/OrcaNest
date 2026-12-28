@@ -1,6 +1,17 @@
 # Changelog
 
-[简体中文](CHANGELOG.zh-CN.md)
+[简体中文 (up to 0.10.0)](CHANGELOG.zh-CN.md)
+
+## 0.11.0 (2026-12-28)
+
+### Larger margin with a limit
+
+- **Time left over now goes into the margin.** Once the layout reaches your **Limit**, OrcaNest uses the rest of **Longest search** to move the parts further away from the edge of the bed. The number of parts, the sets and the spacing you set stay the same.
+- A search with a limit therefore usually takes the full time now. It only ends earlier if a better result is proven to be impossible.
+- The line below the count shows the smallest margin, how it has grown and, if there is room, how long ago it last grew.
+- **Stop** works at any time and keeps the best layout so far. **Continue** goes on from there and looks for a larger margin.
+- If your current arrangement already has the full number and fits the settings, it is only replaced if the margin grows by more than 0.1 mm.
+- Without a limit, if the limit is not reached, or if you only fill the gaps, everything works as in 0.10.0.
 
 ## 0.10.0 (2026-12-28)
 

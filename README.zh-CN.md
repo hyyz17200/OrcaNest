@@ -22,10 +22,10 @@ OrcaNest 按真实轮廓排版，让带凹陷的零件互相嵌套。零件越�
 - **按套混排**。设为 1 个支架配 2 个卡扣，排出的数量始终配套。
 - **保留排列，只补空位**。手工摆好的零件都不动，只在剩下的空位里再添加。
 - **按真实形状避让支撑**。后台切片取得支撑轮廓，树枝伸向哪边，就只在哪边留位置。
-- **少量零件自动收拢居中**。设好数量上限，零件就聚在热床中间。
+- **少量零件自动收拢居中**。设好数量上限，零件就聚在热床中间，剩下的时间用来加大热床边距。
 - **避开打印机的限制**。自动避让擦拭塔和热床禁用区，给裙边留位置，零件只放在喷嘴能打到的地方。
 - **每个布局都精确校验**，用原始几何复核间距和边界，通过了才显示。
-- **保留最好的布局**。随时可以停止，之后还能接着优化。当前的摆法如果符合设置，只有排得更多时才会替换。
+- **保留最好的布局**。随时可以停止，之后还能接着优化。当前的摆法如果符合设置，只有排得更多，或者已排够上限而边距增加超过 0.1 mm 时，才会替换。
 - **直接修改当前工程**。一键应用、切片，也能一键撤销整次排版。
 
 ![OrcaNest 界面：带支撑的支架和卡扣按套混排，半透明部分是支撑](docs/images/window.zh-CN.png)
@@ -68,7 +68,7 @@ OrcaNest 按真实轮廓排版，让带凹陷的零件互相嵌套。零件越�
 4. 每次找到更好的布局，都用原始轮廓重新计算间距，剔除不合格的零件。
 5. 把位置和旋转写回工程，再读回核对。
 
-详细用法见[使用说明](docs/guide.zh-CN.md)，每一版的变化见[更新日志](CHANGELOG.zh-CN.md)。
+详细用法见[使用说明](docs/guide.zh-CN.md)，每一版的变化见[更新日志（英文）](CHANGELOG.md)。
 
 ## 开发
 
@@ -77,7 +77,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pip wheel . --no-deps -w dist
-.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.10.0-py3-none-any.whl
+.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.11.0-py3-none-any.whl
 ```
 
 `python -m orcanest 工程.3mf` 可在命令行处理已保存的 3MF。
