@@ -24,10 +24,12 @@ from __future__ import annotations
 
 from .i18n import count_text, tr
 
+import atexit
 import threading
 import time
 from copy import deepcopy
 from contextvars import copy_context
+from functools import cache
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -59,6 +61,20 @@ _MOST_LEFT = 2
 _SOLVER_SLOTS = threading.BoundedSemaphore(_MOST_LEFT + 1)
 
 
+@cache
+def _register_margin_cleanup():
+    # Register after the native module loads, so this runs before its teardown.
+    # Stop and window close must never wait for an uninterruptible native call.
+    @atexit.register
+    def drain():
+        until = time.monotonic() + 8.5
+        workers = [t for t in threading.enumerate() if hasattr(t, "_orcanest_margin_cancel")]
+        for worker in workers:
+            worker._orcanest_margin_cancel.set()
+        for worker in workers:
+            worker.join(max(0., until - time.monotonic()))
+
+
 def native_available():
     if not _SOLVER_SLOTS.acquire(blocking=False):
         return False
@@ -81,6 +97,7 @@ class NestParams:
     margin: float = 3.0           # part to bed edge, mm
     time_limit: float = 120.0     # seconds
     rotation_step: float = 0.0    # 0 = any angle allowed, else only multiples of this (deg)
+    explicit_limit: bool = True   # False for an empty field or a lower host capacity
 
 
 @dataclass
@@ -215,6 +232,7 @@ class Nester:
         self.checked: list[Placement] = list(incumbent or [])
         self.seed_count = len(self.checked)    # does not steer the independent search's self.best
         self._probing = False
+        self._margin_probe = False
         self._reserved = False
         self.history: list[tuple[float, int]] = []
         self.log: list[str] = []
@@ -397,14 +415,18 @@ class Nester:
         # it runs out in a thread of its own, and nothing it finds then counts.
         try:
             p.new_solution_callback = cb
-            threading.Thread(target=solve, name="OrcaNest solver", daemon=True).start()
+            worker = threading.Thread(target=solve, name="OrcaNest solver", daemon=True)
+            if self._margin_probe:
+                _register_margin_cleanup()
+                worker._orcanest_margin_cancel = self.cancel
+            worker.start()
         except BaseException:
             _SOLVER_SLOTS.release()
             raise
         latest = min(self.deadline, time.time() + p.time_limit) + _PATIENCE if self.give_up else self.deadline + _PATIENCE
         if self._probing:
             latest = min(latest, self.deadline)
-        while not finished.wait(.05):
+        while not finished.wait(.01 if self._margin_probe else .05):
             if self.cancel.is_set() or time.time() > latest:
                 break
         if not finished.is_set():

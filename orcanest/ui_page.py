@@ -108,6 +108,7 @@ summary{cursor:pointer;color:var(--quiet);user-select:none;border-radius:4px}
 #comparison{margin-top:4px}
 #rotationHint{grid-column:1/-1}
 #status{font-size:12px;color:var(--quiet);white-space:pre-line;overflow-wrap:anywhere;margin-top:2px}
+#status.margin{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #advice{font-size:12px;margin-top:4px;white-space:pre-line;overflow-wrap:anywhere}
 #resultWarning,#poseWarning{font-size:12px;color:var(--warn);margin-top:4px;overflow-wrap:anywhere;white-space:pre-line}
 #status.err{color:var(--error);max-height:40vh;overflow:auto;scrollbar-width:thin}
@@ -171,7 +172,7 @@ const fields=['max_count','spacing','margin','time_limit','rotation_step'], swit
 const grey='#88939d', palette=['#39b7a1','#f3ad60','#91a7fa','#e87f9a','#a6c95e','#c798e9'];
 let rows=[],original=null,active=[],turned=[],busy=false,haveResult=false,stopping=false,tower=false;
 let earlier=[],kept=0;
-let timer,pending,inspectTimer,sizeTimer,copyTimer,revision=0,maxClearance,note='',noteTitle='',slice=true;
+let timer,marginAt=null,liveMargin='',pending,inspectTimer,sizeTimer,copyTimer,revision=0,maxClearance,note='',noteTitle='',slice=true;
 let run=0,attempted=false,continuable=false,baseline=null,pendingLogs=[],bestCount=0,lastImproved=0,activeBase=0,reduced=false,foundBetter=false;
 const debugTimings={draws:0,drawSeconds:0};
 let column=0,side=300,bed=0,ratio=1,natural=0,longest=0;
@@ -209,20 +210,36 @@ function countUp(text,limit){
     flushDisplay();
     const s=(performance.now()-start)/1000;
     if(limit){ $('line').firstChild.style.width=Math.min(100,100*s/limit)+'%';$('roundTime').textContent=Math.floor(s)+'/'+limit+'[[ s| 秒]]'; }
-    if(!stopping) showStatus(text(Math.floor(s)));
+    if(stopping) return;
+    if(liveMargin) showMargin(activeBase+s);
+    else showStatus(text(Math.floor(s)));
   };
   show();
   timer=setInterval(show,1000);
+}
+function showMargin(now){
+  const age=Math.max(0,Math.floor(now-marginAt));
+  const detail=marginAt==null?'':' · [[Last gain |上次提升 ]]'+age+'[[ s ago| 秒前]]';
+  showStatus(liveMargin+detail);
+  const el=$('status');
+  el.className='margin';
+  if(el.scrollWidth>el.clientWidth) el.textContent=liveMargin;
+}
+function marginText(values,final=false){
+  if(!values) return '';
+  const [first,last]=values.map(v=>v.toFixed(2));
+  const change=!final && values[1]>values[0] && first!==last;
+  return '[[Min. margin |最小边距 ]]'+(change?first+' → ':'')+last+' mm';
 }
 function flushDisplay(){
   if(pending){
     const m=pending; pending=null;
     if(m.poses.length>bestCount){ bestCount=m.poses.length; lastImproved=m.last_improved??lastImproved;foundBetter=m.improved??true; }
-    draw(m.poses);
+    draw(m.poses);liveMargin=marginText(m.margin_change);marginAt=m.margin_at??null;
   }
   if(pendingLogs.length){ addLog(pendingLogs.join('\n')); pendingLogs=[]; }
 }
-function endPreview(){ clearInterval(timer);clearTimeout(copyTimer);pending=null;flushDisplay();$('roundTime').hidden=true;$('line').className='';$('line').firstChild.style.width=''; }
+function endPreview(){ liveMargin='';clearInterval(timer);clearTimeout(copyTimer);pending=null;flushDisplay();$('roundTime').hidden=true;$('line').className='';$('line').firstChild.style.width=''; }
 const pad=16, gap=20;
 function fit(){
   const app=$('app').getBoundingClientRect(), room=app.width-2*pad-gap;
@@ -587,6 +604,7 @@ function onMsg(m){
     if(!haveResult && !m.blocked)headline(kept?'[[No additions|未找到新增]]':'[[No usable layout|未找到可用布局]]',$('was').textContent);
     if(m.details)$('count').title=m.details;
     note=m.stopped?'[[Stopped|已停止]]':'[[Done|已完成]]';
+    if(haveResult && m.margin_change)note+=' · '+marginText(m.margin_change,true);
     noteTitle=[m.min_gap==null?'':'[[smallest spacing |最小间距 ]]'+m.min_gap+' mm',m.min_edge==null?'':'[[smallest margin |最小边距 ]]'+m.min_edge+' mm'].filter(Boolean).join('[[, |，]]');
     noteTitle=haveResult && noteTitle?'[[Only the parts placed in this round: |仅指本轮排入的零件：]]'+noteTitle:note;
     if(haveResult && noteTitle!==note)$('count').title+=($('count').title?'\n':'')+noteTitle;

@@ -14,7 +14,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(prog="orcanest", description="High-density irregular nesting for Orca 3MF projects")
     ap.add_argument("project")
     ap.add_argument("--object", help="object id (default: the only / first object)")
-    ap.add_argument("--max", type=int, default=60, help="maximum number of copies (60)")
+    ap.add_argument("--max", type=int, help="maximum number of copies (60)")
     ap.add_argument("--spacing", type=float, default=2.0, help="part to part gap, mm (2.0)")
     ap.add_argument("--margin", type=float, default=3.0, help="bed edge margin, mm (3.0)")
     ap.add_argument("--time", type=float, default=120.0, help="solver time limit, s (120)")
@@ -47,7 +47,8 @@ def main(argv=None) -> int:
     margin = clearance.margin(proj, [oid], {}, a.margin)
     if margin > a.margin:
         print(f"margin {margin:g} mm instead of {a.margin:g} mm, to keep the skirt on the bed")
-    params = NestParams(a.max, a.spacing, margin, a.time, a.rotation_step)
+    params = NestParams(60 if a.max is None else a.max, a.spacing, margin, a.time, a.rotation_step,
+                        explicit_limit=a.max is not None)
 
     def progress(n, t, how):
         print(f"  {t:6.1f}s  best = {n}  ({how})", flush=True)
@@ -60,7 +61,7 @@ def main(argv=None) -> int:
     if comparison(res):
         print(comparison(res))
     print(f"result: {res.count} copies (solver {res.solver_count}) in {res.elapsed:.1f}s; "
-          f"min gap {r.min_gap:.3f} mm, min edge {r.min_edge:.3f} mm, valid={r.ok}")
+          f"min gap {r.min_gap:.3f} mm, min edge {res.outer_edge:.3f} mm, valid={r.ok}")
     if a.svg:
         with open(a.svg, "w", encoding="utf-8") as f:
             f.write(pipeline.preview_svg(res))

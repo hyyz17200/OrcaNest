@@ -67,30 +67,35 @@ def same_geometry(a, b):
 
 
 def verified(job, params, placements):
+    return checked_report(job, params, placements) is not None
+
+
+def checked_report(job, params, placements):
     """Accept the entire incumbent or reject it. Never legalize an incumbent."""
     if not placements:
-        return False
+        return None
     counts = [0] * len(job.ids)
     for p in placements:
         if (type(p.part) is not int or not 0 <= p.part < len(counts)
                 or not np.isfinite([p.x, p.y, p.angle]).all()
                 or not allowed(job.footprints[p.part], p.angle, params.rotation_step)):
-            return False
+            return None
         counts[p.part] += 1
     sets = min(n // q for n, q in zip(counts, job.quantities))
     if not 0 < sets <= params.max_count or counts != [sets * q for q in job.quantities]:
-        return False
-    if not validator.check(job.footprints, placements, job.bed.shape, params.spacing, params.margin,
-                           job.obstacles, **rules(job)).ok:
-        return False
+        return None
+    report = validator.check(job.footprints, placements, job.bed.shape, params.spacing, params.margin,
+                             job.obstacles, **rules(job))
+    if not report.ok:
+        return None
     # This is the same count/other-plate preflight used before applying. No host writes.
     if hasattr(job.project, "_plan_object"):
         try:
             for i, oid in enumerate(job.ids):
                 job.project._plan_object(oid, [p for p in placements if p.part == i], bool(job.kept))
         except ValueError:
-            return False
-    return True
+            return None
+    return report
 
 
 def fewest_sets(project, recipe):

@@ -129,3 +129,54 @@ finish(3,{poses:[[10,20,0,0],[30,20,0,1],[50,20,0,1]]});
 console.log(JSON.stringify($('comparison').textContent));
 """)
     assert "基线：0 完整套 · 11 件" in out and "3 完整套" not in out
+
+
+def test_same_count_margin_is_batched_and_final_result_wins():
+    for chinese, label, done in [(True, "最小边距", "已完成"), (False, "Min. margin", "Done")]:
+        out = run(CLOCK + """
+load(part('a',1,1));$('start').click();preview();
+onMsg({type:'status',run,state:'busy',phase:'finish',text:'finish'});
+const status=()=>$('status').textContent;
+for(const edge of [8.1,9.2,10.3]) onMsg({type:'progress',run,poses:poses(2),margin_change:[8,edge]});
+advance(999);const before=status();advance(1);const live=status();
+onMsg({type:'progress',run,poses:poses(2),margin_change:[8,11]});
+finish(2,{margin_change:[8,12.25]});advance(2000);const result=status();
+$('margin').oninput();
+console.log(JSON.stringify([before.startsWith('finish'),live,result,status().includes('mm'),
+  ...[[8,8],[8,8.004],[8,7.99]].map(v=>marginText(v).includes('→'))]));
+""", chinese)
+        assert out == [True, f"{label} 8.00 → 10.30 mm", f"{done} · {label} 12.25 mm",
+                       False, False, False, False]
+
+
+def test_margin_progress_keeps_the_original_round_clock_and_bar():
+    out = run(CLOCK + """
+load(part('a',1,1));$('start').click();preview({limit:20});
+const sample=()=>[$('roundTime').hidden,$('roundTime').textContent,$('line').className,$('line').firstChild.style.width];
+advance(3000);const count=sample();
+onMsg({type:'progress',run,poses:poses(2)});advance(5000);const pull=sample();
+onMsg({type:'progress',run,poses:poses(2),margin_change:[8,12]});advance(1000);
+const live=sample(),label=$('status').textContent;advance(6000);const later=sample();
+finish(2,{margin_change:[8,12]});
+console.log(JSON.stringify([count,pull,live,label,later,$('roundTime').hidden]));
+""")
+    assert out == [[False, "3/20 秒", "", "15%"], [False, "8/20 秒", "", "40%"],
+                   [False, "9/20 秒", "", "45%"], "最小边距 8.00 → 12.00 mm",
+                   [False, "15/20 秒", "", "75%"], True]
+
+
+def test_margin_age_uses_acceptance_time_and_drops_first_when_narrow():
+    for chinese, detail in [(True, "上次提升 6 秒前"), (False, "Last gain 6 s ago")]:
+        out = run(CLOCK + """
+load(part('a',1,1));$('start').click();preview({elapsed:60,limit:30});
+const status=$('status');
+onMsg({type:'progress',run,poses:poses(2),margin_change:[8,8],margin_at:null});
+advance(3000);const initial=status.textContent;
+onMsg({type:'progress',run,poses:poses(2),margin_change:[8,12],margin_at:62.8});
+advance(6000);const wide=status.textContent;
+status.scrollWidth=300;status.clientWidth=260;advance(1000);
+console.log(JSON.stringify([initial,wide,status.textContent,status.title]));
+""", chinese)
+        assert " · " not in out[0] and detail in out[1]
+        assert out[2] == out[1].split(" · ")[0] and "8.00 → 12.00 mm" in out[2]
+        assert "7" in out[3]

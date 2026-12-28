@@ -205,6 +205,11 @@ def plugin_mod(monkeypatch):
     pkg = importlib.import_module("orcanest")
     # Most tests reach their limit at once. Do not spend seconds on a tighter group in each of them.
     importlib.import_module("orcanest.nesting").Nester.pull_together = lambda *args: []
+    # Host glue tests model no further layout found. Native fixed-count probes run in test_tighten.
+    def no_more_time(solver, *args):
+        solver.deadline = 0
+        return []
+    monkeypatch.setattr(importlib.import_module("orcanest.tighten"), "trial", no_more_time)
     yield pkg, reg
     for m in [m for m in sys.modules if m.startswith("orcanest")]:
         sys.modules.pop(m, None)

@@ -65,6 +65,7 @@ def parse_params(params: dict) -> NestParams:
         raise ValueError(tr("The limit must be a whole number.", "「上限」必须是整数"))
     p = NestParams(
         max_count=int(count),
+        explicit_limit=params.get("max_count", "") != "",
         spacing=_num(params, "spacing", 2.0, 0.0, 50.0),
         margin=_num(params, "margin", 3.0, 0.0, 50.0),
         time_limit=_num(params, "time_limit", 120.0, 1.0, 3600.0),
@@ -402,7 +403,9 @@ class Session:
         with self._inspect_lock:
             self._next_inspection = None
         avoid_tower = bool(params.get("avoid_prime_tower", self.project.avoid_prime_tower))
-        work = recipe, replace(p, max_count=min(limit, p.max_count)), avoid_tower, extras, angles, keys, keep
+        effective = replace(p, max_count=min(limit, p.max_count),
+                            explicit_limit=p.explicit_limit and not keep and p.max_count <= limit)
+        work = recipe, effective, avoid_tower, extras, angles, keys, keep
         if self.outlines.keys() >= set(keys.values()):
             self._spawn(self._run, *work, fresh=False)
         else:
@@ -519,7 +522,11 @@ class Session:
             solve_clock[0] = clock
             self._clock_state = elapsed, clock
 
-        def progress(placements):
+        prior_margin = self.search.get("tighten", {})
+        margin_peak = margin_at = None
+
+        def progress(placements, start=None, edge=None):
+            nonlocal margin_peak, margin_at
             # A burst can contain the last improvement of a long search. Never
             # discard a new best based on how recently the previous one arrived.
             with updates.lock:
@@ -530,8 +537,19 @@ class Session:
                     self.found_better = True
                 if len(placements) > self.best_count:
                     self.best_count, self.last_improved = len(placements), now
+                if edge is not None:
+                    # A compact tie, or recovery to a previously displayed
+                    # margin, is not a new improvement. Timestamp before batching.
+                    if margin_peak is None:
+                        margin_peak = round(start, 2)
+                        if prior_margin.get("edge") == start:
+                            margin_at = prior_margin.get("gain_at")
+                            margin_peak = max(margin_peak, prior_margin.get("display_peak", margin_peak))
+                    if round(edge, 2) > margin_peak:
+                        margin_peak, margin_at = round(edge, 2), now
                 self._checkpoint = job, params, list(placements), self.baseline
                 updates.queue({"type": "progress", "poses": self._poses(placements),
+                               "margin_at": margin_at, "margin_change": [start, edge] if edge is not None else None,
                                "elapsed": now, "last_improved": self.last_improved, "improved": self.found_better})
 
         repeats = userlog.Repeats()
@@ -564,14 +582,16 @@ class Session:
                 log(tr(f"Extra clearance · {label}{fixed} +{value:g} mm", f"单侧预留 · {label}{fixed} +{value:g} mm"), detail=True)
         try:
             res = pipeline.run(job, params, cancel=cancel, on_layout=progress, on_log=log,
-                               incumbent=incumbent, search=self.search,
+                               incumbent=incumbent, proposal=proposal, search=self.search,
                                baseline=self.baseline, timings=timing, on_ready=ready, wait_for_solver=True,
-                               on_phase=self._phase)
+                               on_phase=self._phase, on_margin=progress)
         finally:
             for line in repeats.summary():
                 updates.queue({"type": "log", "line": line})
         self._clock_state = None
         self.search = res.search
+        if margin_at is not None and "tighten" in self.search:
+            self.search["tighten"].update(gain_at=margin_at, display_peak=margin_peak)
         self.elapsed = elapsed + res.solve_elapsed
         if previous:
             best = previous.count
@@ -596,7 +616,14 @@ class Session:
             self._emit({"type": "log", "line": note})
         if not res.count:
             quantity = tr("No additions", "未找到新增布局") if job.kept else tr("No usable layout", "未找到可用布局")
-        self._emit({"type": "log", "line": f"{status} · {quantity} · " + timing.summary()})
+        detail = ""
+        if res.margin_failed:
+            detail = tr(" · Margin search failed, kept checked layout", " · 边距优化出错，已保留合格布局")
+        elif margin := res.search.get("tighten"):
+            start, edge = margin["start"], margin["edge"]
+            value = f"{edge:.2f}" if f"{start:.2f}" == f"{edge:.2f}" else f"{start:.2f} → {edge:.2f}"
+            detail = tr(f" · Min. margin {value} mm", f" · 最小边距 {value} mm")
+        self._emit({"type": "log", "line": f"{status} · {quantity} · " + timing.summary() + detail})
         res.timings = timing.debug()
         self.debug_runs.append(res.timings)
         del self.debug_runs[:-20]
@@ -682,6 +709,8 @@ class Session:
 
     def _post_result(self, res):
         r, blocked = res.report, outcome.unwritable(res)
+        margin = res.search.get("tighten")
+        edge = res.outer_edge
         self._emit({"type": "result", "count": res.count, "sets": res.sets, "solver_count": res.solver_count,
                    "elapsed": round(res.elapsed, 1), "valid": r.ok, "blocked": bool(blocked),
                    "baseline": res.baseline.message() if res.baseline else None,
@@ -691,6 +720,7 @@ class Session:
                    "last_improved": self.last_improved, "improved": self.found_better,
                    "cap": "\n".join(filter(None, [blocked, *self.notes, self._nozzle_note(res)])),
                    "hints": "\n".join(filter(None, [*self.hints, self._cap_note(res)])),
+                   "margin_change": [margin["start"], edge] if margin else None,
                    "min_gap": None if r.min_gap == float("inf") else round(r.min_gap, 3),
-                   "min_edge": None if r.min_edge == float("inf") else round(r.min_edge, 3),
+                   "min_edge": None if edge == float("inf") else round(edge, 3),
                    "poses": self._poses(res.placements)})

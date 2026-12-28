@@ -21,7 +21,7 @@ from shapely.ops import nearest_points
 
 from . import geometry as geo
 from . import clearance, validator
-from . import outcome
+from . import outcome, tighten
 from .nesting import SAFETY, Choice, LayoutFn, NestParams, Nester
 from .project3mf import Bed, Placement, Scene, has_support, nested_path
 from .settings import truthy
@@ -75,10 +75,15 @@ class JobResult:
     source: str = "search"
     solve_elapsed: float = 0.0
     timings: dict = field(default_factory=dict)
+    margin_failed: bool = False
 
     @property
     def count(self) -> int:
         return len(self.placements)
+
+    @property
+    def outer_edge(self) -> float:
+        return tighten.outer_edge(self.job, self.placements, self.report)
 
     @property
     def sets(self) -> int:
@@ -347,8 +352,8 @@ def run(job: Job, params: NestParams,
         cancel: threading.Event | None = None,
         on_layout: LayoutFn | None = None,
         on_log: Callable[[str], None] | None = None, *, incumbent: list[Placement] | None = None,
-        search: dict | None = None, baseline: outcome.Baseline | None = None,
-        timings: Timings | None = None, on_ready=None, wait_for_solver=False, on_phase=None) -> JobResult:
+        search: dict | None = None, baseline: outcome.Baseline | None = None, proposal: JobResult | None = None,
+        timings: Timings | None = None, on_ready=None, wait_for_solver=False, on_phase=None, on_margin=None) -> JobResult:
     t0 = time.time()
     timings = timings or Timings()
     rules = outcome.rules(job)
@@ -362,8 +367,19 @@ def run(job: Job, params: NestParams,
         current = outcome.assess(job, params)
         baseline = baseline or current
         seed, source = (current.placements, "current") if current.valid and not job.kept else ([], "search")
+        continuing = (search or {}).get("tighten") if params.explicit_limit and not job.kept else None
         if incumbent and len(incumbent) > len(seed) and outcome.verified(job, params, incumbent):
             seed, source = incumbent, "previous"
+        elif (params.explicit_limit and not job.kept and incumbent and current.valid
+              and len(incumbent) == len(seed) == params.max_count * sum(job.quantities)
+              and (proposal is None or (replace(proposal.params, time_limit=params.time_limit) == params
+                                        and outcome.same_geometry(proposal.job, job)))):
+            # Discard clears search history. A prior preview must stand on its
+            # own under today's rules, including the original plate's margin.
+            checked = outcome.checked_report(job, params, incumbent)
+            if checked and tighten.improves_original(tighten.outer_edge(job, incumbent, checked),
+                                                     tighten.outer_edge(job, seed)):
+                seed, source = incumbent, "previous"
     seed = list(seed)
     checked_before = timings.seconds.get("validation", 0.0)
 
@@ -381,7 +397,13 @@ def run(job: Job, params: NestParams,
                         job.quantities, on_log, lambda placements: valid(placements)[0], give_up=bool(job.kept),
                         incumbent=seed, search=search)
     try:
-        if wait_for_solver and nester.needs_search:
+        # A full plate goes straight to the margin search, unless its bound already rules out a gain.
+        waits = wait_for_solver and nester.needs_search
+        if (wait_for_solver and params.explicit_limit and not job.kept
+                and len(seed) == params.max_count * nester.per_set > 0):
+            edge = tighten.outer_edge(job, seed)
+            waits = not tighten.exhausted(edge, tighten.edge_limit(job, params), edge if source == "current" else None)
+        if waits:
             with timings.measure("wait"):
                 nester.reserve((lambda: on_phase("wait")) if on_phase else None)
         if on_ready:
@@ -392,7 +414,12 @@ def run(job: Job, params: NestParams,
     finally:
         nester.release_reservation()
     timings.add("solve", res.elapsed - (timings.seconds.get("validation", 0.0) - checked_before))
-    if on_phase:
+    # Keep the preview's original clock and determinate bar through centring
+    # and any subsequent margin search. This only controls the busy display.
+    keep_clock = (params.explicit_limit and not job.kept and not nester.cancel.is_set()
+                  and len(res.placements) == params.max_count * nester.per_set > 0
+                  and res.elapsed < params.time_limit)
+    if on_phase and not keep_clock:
         on_phase("finish")
     finish_start, checked_before = time.perf_counter(), timings.seconds.get("validation", 0.0)
     groups = []
@@ -417,9 +444,20 @@ def run(job: Job, params: NestParams,
     if job.kept and placements:
         report.min_gap = min(report.min_gap, _gap_to_kept(job, placements))
     timings.add("finish", time.perf_counter() - finish_start - pull_elapsed - (timings.seconds.get("validation", 0.0) - checked_before))
-    return JobResult(job, params, placements, report, res.solver_count, time.time() - t0,
-                     res.history, res.log, res.area_sets, baseline, res.search, source if preserved else "search",
-                     res.elapsed + pull_elapsed, timings.record())
+    result = JobResult(job, params, placements, report, res.solver_count, time.time() - t0,
+                       res.history, res.log, res.area_sets, baseline, res.search, source if preserved else "search",
+                       res.elapsed + pull_elapsed)
+    prior = continuing if preserved and incumbent == placements else None
+    if prior:
+        edge = tighten.outer_edge(job, placements, report)
+        if prior.get("edge") != edge or not edge <= prior.get("peak", edge) <= edge + tighten.BAND + 1e-9:
+            prior = None
+    if prior:
+        # Stop can skip improve() before it records this round's starting edge.
+        result.search["tighten"] = dict(prior, start=edge)
+    tighten.improve(result, nester, prior, _middle, timings, on_margin)
+    result.elapsed, result.timings = time.time() - t0, timings.record()
+    return result
 
 
 def save(result: JobResult, out_path: str | None = None) -> str:
