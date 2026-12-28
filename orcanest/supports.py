@@ -7,7 +7,7 @@ stacked at the middle of the bed, and one background slice yields them all.
 
 from __future__ import annotations
 
-from .i18n import tr
+from .i18n import chinese, tr
 
 import json
 import math
@@ -373,7 +373,7 @@ class Extractor:
             paths = support.get(labels[pose], np.empty((0, 5)))
             return outline(self.models[pose], paths - (*spots[pose], *spots[pose], 0))
 
-        with ThreadPoolExecutor(geo._THREADS) as pool:
+        with ThreadPoolExecutor(geo._THREADS, initializer=chinese.set, initargs=(chinese.get(),)) as pool:
             return dict(zip(labels, pool.map(shape, labels)))
 
     def _inside(self, shape, xy) -> bool:

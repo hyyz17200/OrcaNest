@@ -18,6 +18,7 @@ from shapely.geometry import LineString, MultiLineString, Point, box
 from orcanest import geometry as geo
 from orcanest import supports
 from orcanest._compat import free_memory
+from orcanest.i18n import chinese
 from orcanest.nesting import Cancelled
 from orcanest.project3mf import Bed, parse_transform
 from orcanest.supports import Copy, Extractor, Outline, Pose, SliceError
@@ -296,6 +297,20 @@ def test_outline_of_many_layers_takes_little_memory(angle):
     assert peak < 30e6 and geo.vertex_count(shape) <= 1000
     area = lines.convex_hull        # the lines are too close together for any part to fit in between
     assert shape.contains(area.buffer(-1)) and area.union(Point(0, 0).buffer(5)).buffer(.6).contains(shape)
+
+
+def test_threads_that_draw_outlines_keep_the_language(monkeypatch):
+    pose, union = Pose("a", 0, 0), shapely.union_all
+    paths, wall = np.array([[0, 0, 30, 0, .4], [0, 5, 30, 5, .4]]), np.array([[1., 1], [19, 19]])
+    monkeypatch.setattr(supports, "read_gcode", lambda data: ({"a": paths}, {"a": wall}))
+    monkeypatch.setattr(shapely, "union_all", lambda polys, grid_size=None: union(polys).intersection(box(0, 0, 5, 5)))
+    extractor = Extractor(NS(slice=lambda spots: b""), Bed(box(0, 0, 100, 100)), {pose: box(0, 0, 20, 20)})
+    token = chinese.set(True)
+    try:
+        with pytest.raises(ValueError, match="无法算出零件的轮廓"):
+            extractor._slice({pose: (0, 0)})
+    finally:
+        chinese.reset(token)
 
 
 def test_outline_closes_slits_but_keeps_useful_holes():

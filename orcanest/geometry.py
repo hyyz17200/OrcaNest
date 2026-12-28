@@ -16,7 +16,7 @@ from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polylabel
 
-from .i18n import tr
+from .i18n import chinese, tr
 
 # Tiny morphological closing radius (mm) that seals float pinholes between
 # projected triangles. Closing only ever grows the shape, so it is safe.
@@ -60,12 +60,16 @@ def _union(polys) -> BaseGeometry:
 
 
 def _missing(whole: BaseGeometry, polys) -> float:
-    """The area (mm2) that a union lacks. Not zero for a good one: tips and slivers narrower than the grid vanish on it."""
+    """The area (mm2) that a union lacks, where that is wider than 2e-5 mm.
+
+    Tips and slivers narrower than the grid vanish on it. Fine walls that are almost upright
+    consist of thousands of them, which together would look like a lost piece.
+    """
     # Prepared geometry must not be shared between threads. Every call makes its own.
     room = whole.buffer(1e-4, quad_segs=1)
     shapely.prepare(room)
     out = np.asarray(polys, dtype=object)[~shapely.covers(room, polys)]
-    return float(shapely.area(shapely.difference(out, room)).sum())
+    return float(shapely.area(shapely.buffer(shapely.difference(out, room), -1e-5)).sum())
 
 
 def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
@@ -98,7 +102,8 @@ def mesh_footprint(vertices: np.ndarray, triangles: np.ndarray) -> BaseGeometry:
     if len(tiles) == 1:
         shape = shadow(tiles[0])
     else:
-        with ThreadPoolExecutor(_THREADS) as pool:
+        # Threads of a pool do not take over the language by themselves.
+        with ThreadPoolExecutor(_THREADS, initializer=chinese.set, initargs=(chinese.get(),)) as pool:
             parts = list(pool.map(shadow, tiles))
             while len(parts) > 1:   # neighbours stay adjacent, so merge in pairs
                 parts = list(pool.map(_union, [parts[k:k + 2] for k in range(0, len(parts), 2)]))

@@ -8,6 +8,7 @@ from shapely.errors import GEOSException
 from shapely.geometry import LineString, Polygon, box
 
 from orcanest import geometry as geo
+from orcanest.i18n import chinese
 from conftest import FIXTURES, prism, star_points
 
 
@@ -120,6 +121,7 @@ def test_a_broken_repeat_is_noticed(monkeypatch, fault, grids, tile):
     [box(0, 0, 10, 10), Polygon([(10, 0), (50, 0), (50, 4e-7)])],
     [box(0, 0, 10, 10), Polygon([(9, 1), (60.1234567, 20.7654321), (60.1234567, 20.76543245)])],
     [Polygon([(0, 0), (40, 0), (40, 4e-7)]), Polygon([(0, 0), (40, 4e-7), (0, 4e-7)])],     # a tile of nothing else
+    [Polygon([(0, k), (40, k), (40, k + 4e-7)]) for k in range(100)],     # 8e-4 mm2 together
 ])
 def test_slivers_may_vanish_on_the_grid(monkeypatch, polys):
     """Real parts have them, in walls that are almost upright. They are no reason to refuse a part."""
@@ -135,6 +137,24 @@ def test_slivers_may_vanish_on_the_grid(monkeypatch, polys):
     whole = geo._union(polys)
     assert tried == [None, 1e-6]
     assert not geo.shapely.covers(whole.buffer(1e-4), polys).all()      # or this test shows nothing
+
+
+def test_a_small_piece_is_no_sliver():
+    part = box(0, 0, 10, 10)
+    assert geo._missing(part, [part, box(10, 0, 10.02, .02)]) > 1e-4
+    assert geo._missing(part, [part, box(10, 0, 10.001, 1)]) > 1e-4
+
+
+def test_threads_that_join_tiles_keep_the_language(monkeypatch):
+    union = geo.shapely.union_all
+    monkeypatch.setattr(geo, "_TILE", 4)
+    monkeypatch.setattr(geo.shapely, "union_all", lambda polys, grid_size=None: BROKEN["piece missing"](union(polys)))
+    token = chinese.set(True)
+    try:
+        with pytest.raises(ValueError, match="无法算出零件的轮廓"):
+            geo.mesh_footprint(*prism(star_points()))
+    finally:
+        chinese.reset(token)
 
 
 @pytest.mark.parametrize("grid", [None, 1e-6])
