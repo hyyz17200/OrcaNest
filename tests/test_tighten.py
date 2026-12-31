@@ -96,12 +96,15 @@ def test_normal_search_and_pull_precede_probe_with_full_budget(monkeypatch):
     monkeypatch.setattr(tighten, "trial", trial)
     result = pipeline.run(replace(job(), project=None), NestParams(2, time_limit=12), on_phase=events.append)
     assert events[:3] == [("count", 12), "pull", "pull"]
+    assert result.search["tighten"]["start"] == 26
     assert events[3][0] == "trial" and 26 < events[3][1] <= 27 and events[3][2] <= 2
-    assert result.report.min_edge == 26 and result.count == 2
+    assert result.report.min_edge == 41 and result.count == 2
 
 
 @pytest.mark.parametrize("end", ["stop", "timeout", "error", "invalid"])
 def test_full_plate_stop_resume_and_exact_rollback(monkeypatch, end, probe_clock):
+    # Isolate global trial rollback. The local pass alone can reach 41 here.
+    monkeypatch.setattr(tighten.compact, "candidates", lambda *args: ())
     plate = Plate(((20, 50), (80, 50)))
     prepared = job(plate)
     params = NestParams(2, time_limit=5)
@@ -314,6 +317,7 @@ def test_discard_reuses_only_compatible_verified_full_layout(plugin_mod, monkeyp
 
 
 def test_equal_count_invalid_incumbent_is_not_trusted(monkeypatch, probe_clock):
+    monkeypatch.setattr(tighten.compact, "candidates", lambda *args: ())
     prepared = job(Plate(((20, 50), (80, 50))))
     monkeypatch.setattr(tighten, "trial", lambda *args: probe_clock(20) or [])
     for poses in [pair(49), [Placement(45, 35, 50), Placement(0, 65, 50)]]:
@@ -344,7 +348,8 @@ def test_locked_search_uses_full_budget_and_resumes_variations(monkeypatch, prob
     assert queries[cut][3] == first["variant"] + 1
     assert [q[0] for q in queries] == list(range(len(queries)))
     assert len(set(q[1] for q in queries)) == len(queries)
-    assert sum(q[2] for q in queries) == 122 and result.placements == pair(20)
+    assert sum(q[2] for q in queries) == 122 and result.placements == pair(45)
+    assert result.search["tighten"]["pushes"] == 1
     assert params.margin == 3 and params.spacing == 2
 
 

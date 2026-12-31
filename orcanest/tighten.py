@@ -11,8 +11,9 @@ from dataclasses import dataclass, replace
 from shapely.geometry import Polygon
 from shapely.ops import unary_union
 
-from . import geometry as geo, outcome
+from . import compact, geometry as geo, outcome
 from .nesting import SAFETY, Cancelled
+from .project3mf import Placement
 from .validator import TOL
 
 BAND = .1
@@ -200,31 +201,77 @@ def improve(result, solver, previous, middle, timings, notify):
         state.update(start=floor, edge=floor, peak=peak)
         result.search["tighten"] = state
 
+        # A strong local improvement must not raise the targets of the native
+        # search. Its next winner can still contain much more removable space.
+        delivered = best
+        global_poses = result.placements
+        rectangular = (result.count > 1 and job.bed.shape.equals(job.bed.shape.envelope)
+                       and job.bed.plate.equals(job.bed.plate.envelope))
+        if rectangular and "global" in state:
+            # The incumbent was checked above. Recheck the independent native
+            # winner before trusting its cursor (including on a resumed Stop).
+            saved = state["global"]
+            try:
+                poses = [Placement(*row) for row in saved["poses"]]
+                saved_peak = float(saved["peak"])
+                if not all(math.isfinite(v) for p in poses for v in (p.angle, p.x, p.y)):
+                    poses = []
+            except (KeyError, TypeError, ValueError):
+                poses = []
+            checked_global = check(poses)
+            if not active():
+                return
+            score = measure(job, poses, checked_global) if checked_global else None
+            if score and score.edge <= saved_peak <= min(score.edge + BAND + 1e-9, peak):
+                best, global_poses, peak = score, poses, saved_peak
+                floor = best.edge
+            else:
+                state.clear()
+                peak = floor
+                state.update(start=floor, edge=floor, peak=peak)
+
+        def remember():
+            if rectangular:
+                state["global"] = dict(peak=peak, poses=[(p.angle, p.x, p.y, p.part) for p in global_poses])
+
         def publish():
             if notify:
-                notify(result.placements, state["start"], best.edge)
+                notify(result.placements, state["start"], delivered.edge)
 
-        def consider(poses):
-            nonlocal best, peak
+        def consider(poses, local_tick=None):
+            nonlocal best, peak, delivered, global_poses
             report = check(poses)
             if not report:
                 return
             score = measure(job, poses, report)
             if not active():
                 return
-            peak = max(peak, score.edge)
-            state["peak"] = peak
+            local = local_tick is not None
+            if local:
+                local_tick()
+            if not local:
+                peak = max(peak, score.edge)
+                state["peak"] = max(peak, delivered.edge)
             if protected and not improves_original(score.edge, state["start"]):
                 return
-            if score.better(best, peak, floor):
-                best = score
-                result.placements, result.report, result.source = poses, report, "search"
-                state["edge"] = best.edge
-                publish()
+            if not local and score.better(best, peak, floor):
+                best, global_poses = score, poses
+            # A global tie may still beat the delivered layout by more than
+            # BAND. Keep the two decisions independent on compactable beds.
+            if rectangular:
+                if not score.better(delivered, state["peak"], delivered.edge):
+                    return
+            elif score is not best:
+                return
+            delivered = score
+            result.placements, result.report, result.source = poses, report, "search"
+            state["edge"] = score.edge
+            state["peak"] = max(peak, score.edge)
+            publish()
 
         publish()
         # An already full plate may need only a translation.
-        if result.source != "search" and active():
+        if result.source != "search" and active() and "global" not in state:
             centered = middle(job, params, result.placements)
             if centered:
                 consider(centered[1])
@@ -236,12 +283,74 @@ def improve(result, solver, previous, middle, timings, notify):
         limit = edge_limit(job, params)
         if exhausted(best.edge, limit, state["start"] if protected else None):
             return
+        local_budget = min(6., solver._remaining() * .05)
+        turn_budget = local_budget * .25
+        remember()
+
+        # Two direct directions, then two directions per single-part turn.
+        # Store the first unfinished direction and whether it timed out once.
+        finish = 2 * (result.count + 1)
+
+        def push():
+            nonlocal local_budget, turn_budget
+            if not rectangular or local_budget < .01 or not active():
+                return
+            step, retried = state.get("cursor", (0, False))
+            if step >= finish or (step >= 2 and turn_budget <= 0):
+                return
+            progress = compact.Progress(step)
+            start = time.perf_counter()
+            end = start + min(2., local_budget, solver._remaining() * .1)
+            turning = None
+
+            def tick():
+                nonlocal turning
+                now = time.perf_counter()
+                if progress.step >= 2:
+                    if turning is None:
+                        turning = now
+                    if now - turning >= min(.4, turn_budget):
+                        raise Cancelled
+                if not active() or now >= end:
+                    raise Cancelled
+
+            state["pushes"] = state.get("pushes", 0) + 1
+            state["cursor"] = (finish, False)
+            try:
+                for poses in compact.candidates(job, params, global_poses, middle, check, tick, progress):
+                    tick()
+                    consider(poses, tick)
+                    # The generator advances on next(), even when validation
+                    # returned early because Stop arrived inside the check.
+                    if not active():
+                        raise Cancelled
+            except Cancelled:
+                stalled = retried and progress.step == step
+                if not active():
+                    state["cursor"] = (progress.step, stalled)
+                elif not stalled:
+                    state["cursor"] = (progress.step, True)
+            except Exception:
+                local_budget = 0
+                result.margin_failed = True
+                logging.getLogger("orcanest.solver").exception("Skipping local compaction")
+            finally:
+                now = time.perf_counter()
+                elapsed = now - start
+                if turning is not None:
+                    turn_budget -= now - turning
+                local_budget -= elapsed
+                state["push_seconds"] = state.get("push_seconds", 0.) + elapsed
+
+        push()
+        if not active():
+            return
         high, initial = bounds(job, params.max_count, peak)
         step = state.get("step", initial)
         misses = state.get("misses", 0)
         variant = state.get("variant", 0)
         extended = variant or state.get("extended") or high - peak <= BAND
-        while active() and solver._remaining() >= .05 and best.edge < limit:
+        while active() and solver._remaining() >= .05 and delivered.edge < limit:
             before = peak
             attempt = state.get("attempt", 0)
             if extended:
@@ -262,6 +371,7 @@ def improve(result, solver, previous, middle, timings, notify):
                 budget = 2.
             state.update(attempt=attempt + 1, target=target, variant=variant)
             poses = trial(solver, job, target, attempt, min(budget, solver._remaining()))
+            prior = best
             if poses and active():
                 centered = middle(job, params, poses)
                 if centered and centered[1] != poses:
@@ -269,6 +379,15 @@ def improve(result, solver, previous, middle, timings, notify):
                 # With an irregular edge or an obstacle, moving can cost margin.
                 if peak < target or not solver.rect or (variant and (not centered or centered[1] == poses)):
                     consider(poses)
+                remember()
+            if rectangular:
+                if best is not prior:
+                    state.pop("cursor", None)
+                    push()
+                elif 2 <= state.get("cursor", (0,))[0] < finish:
+                    # Resume optional turns only after a native miss. A direct
+                    # push that timed out waits for Continue as before.
+                    push()
             if variant:
                 continue
             at_min = step <= BAND

@@ -162,6 +162,8 @@ def test_support_cache_hits_are_debug_data_and_each_round_has_one_timing_line(or
 
 
 def test_hidden_support_continue_rechecks_and_keeps_the_qualified_best(orca):
+    from orcanest import outcome, tighten
+
     reg = orca[1]
     reg["painted"] = True
     cap, win, reg = opened(orca)
@@ -169,9 +171,19 @@ def test_hidden_support_continue_rechecks_and_keeps_the_qualified_best(orca):
     session.join()
     assert start(cap, win, **request())
     first, baseline, improved = session.elapsed, session.baseline, session.last_improved
-    assert session.result.count == 6
+    before = session.result
+    assert before.count == 6
     assert not start(cap, win, **request(time_limit=3))
-    assert session.result.count == 6 and session.result.source == "previous"
+    after = session.result
+    assert after.count == 6 and outcome.verified(after.job, after.params, after.placements)
+    assert apart(session, 1, {"square": 90})
+    if after.placements == before.placements:
+        assert after.source == "previous"
+    else:
+        # Continue may finish an interrupted half-turn on the same support cache.
+        old = tighten.measure(before.job, before.placements, before.report)
+        new = tighten.measure(after.job, after.placements, after.report)
+        assert after.source == "search" and new.better(old, old.edge, old.edge)
     assert session.baseline is baseline and session.elapsed >= first and session.last_improved == improved
     assert session.debug_runs[-1]["counts"]["support_cache_hits"] == 4
     assert "support_slices" not in session.debug_runs[-1]["counts"]
