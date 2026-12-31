@@ -77,7 +77,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pip wheel . --no-deps -w dist
-.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.11.0-py3-none-any.whl
+.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.12.0-py3-none-any.whl
 ```
 
 `python -m orcanest project.3mf` nests a saved 3MF from the command line.

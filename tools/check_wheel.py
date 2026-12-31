@@ -1,6 +1,6 @@
 """Check a local wheel against this checkout, then smoke-test it without installing.
 
-    python tools/check_wheel.py dist/orcanest-0.11.0-py3-none-any.whl
+    python tools/check_wheel.py dist/orcanest-0.12.0-py3-none-any.whl
 
 Uses the development interpreter's dependencies. Does not access OrcaSlicer.
 """

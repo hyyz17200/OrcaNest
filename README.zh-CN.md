@@ -77,7 +77,7 @@ python -m venv .venv
 .venv\Scripts\pip install -r requirements-dev.txt
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pip wheel . --no-deps -w dist
-.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.11.0-py3-none-any.whl
+.venv\Scripts\python tools/check_wheel.py dist/orcanest-0.12.0-py3-none-any.whl
 ```
 
 `python -m orcanest 工程.3mf` 可在命令行处理已保存的 3MF。

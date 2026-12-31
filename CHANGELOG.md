@@ -2,6 +2,11 @@
 
 [简体中文 (up to 0.10.0)](CHANGELOG.zh-CN.md)
 
+## 0.12.0 (2027-01-01)
+
+- After reaching your **Limit** on a rectangular bed, OrcaNest can use remaining search time to close gaps by sliding parts together and trying allowed 180° turns. **Continue** resumes unfinished moves.
+- OrcaNest now checks the outline again after each attempt to combine projected triangles. If the first retry still loses a piece, it tries a second grid. If no reliable outline can be built, it stops with an error in the selected language.
+
 ## 0.11.0 (2026-12-28)
 
 ### Larger margin with a limit
